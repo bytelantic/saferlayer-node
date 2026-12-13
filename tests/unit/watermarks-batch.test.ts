@@ -74,7 +74,7 @@ describe('Watermarks.create() batch outcomes', () => {
       // The accepted (and billed) inputs were polled and downloaded anyway.
       expect(partial.results.map(r => r.index)).toEqual([0, 2]);
       expect(partial.results.map(r => r.result.watermarkId)).toEqual(['wm_0', 'wm_2']);
-      expect(partial.results[0].result.image).toEqual(MINIMAL_PNG_BUFFER);
+      expect(partial.results[0].result).toMatchObject({ fileType: 'image', image: MINIMAL_PNG_BUFFER });
 
       expect(partial.failures).toHaveLength(1);
       expect(partial.failures[0].index).toBe(1);

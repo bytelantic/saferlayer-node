@@ -1,9 +1,6 @@
-import { readFile } from 'node:fs/promises';
-import { basename } from 'node:path';
 import type {
   SaferLayerClientOptions,
   RequestOptions,
-  WatermarkInput,
 } from './types/index.js';
 import {
   SaferLayerError,
@@ -265,86 +262,6 @@ export class SaferLayerClient {
       parseJson: false,
     });
   }
-}
-
-/**
- * Known image magic byte signatures, used to give uploads a real
- * Content-Type instead of application/octet-stream.
- */
-const MIME_SIGNATURES: Array<{ mime: string; matches: (buf: Buffer) => boolean }> = [
-  {
-    mime: 'image/jpeg',
-    matches: buf => buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff,
-  },
-  {
-    mime: 'image/png',
-    matches: buf => buf.length >= 8 &&
-      buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
-      buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a,
-  },
-  {
-    mime: 'image/gif',
-    matches: buf => buf.length >= 4 && buf.toString('ascii', 0, 4) === 'GIF8',
-  },
-  {
-    mime: 'image/webp',
-    matches: buf => buf.length >= 12 &&
-      buf.toString('ascii', 0, 4) === 'RIFF' &&
-      buf.toString('ascii', 8, 12) === 'WEBP',
-  },
-];
-
-/**
- * Sniff an image buffer's magic bytes to determine its MIME type.
- * Returns undefined when the bytes match none of the known signatures -
- * callers should still send the request and let the server decide.
- */
-export function sniffImageMimeType(buffer: Buffer): string | undefined {
-  return MIME_SIGNATURES.find(signature => signature.matches(buffer))?.mime;
-}
-
-/** Result of preparing an image input for multipart upload. */
-export interface PreparedImage {
-  blob: Blob;
-  filename: string;
-}
-
-/**
- * Prepare a watermark input's image for multipart upload.
- *
- * File paths are read from disk and named by their basename. Buffers and
- * paths both get their MIME type set from their magic bytes so the upload
- * is self-describing in logs and network traces. A Blob or File the caller
- * already constructed is passed through unchanged, preserving whatever
- * type/name they set.
- */
-export async function prepareImage(
-  image: WatermarkInput['image']
-): Promise<PreparedImage> {
-  if (typeof image === 'string') {
-    // It's a file path - read it
-    const buffer = await readFile(image);
-    const type = sniffImageMimeType(buffer);
-    return {
-      blob: new Blob([buffer], type ? { type } : undefined),
-      filename: basename(image),
-    };
-  }
-
-  if (Buffer.isBuffer(image)) {
-    const type = sniffImageMimeType(image);
-    return {
-      blob: new Blob([image], type ? { type } : undefined),
-      filename: 'image',
-    };
-  }
-
-  // Already a Blob (or File, which extends Blob) - preserve what the caller supplied.
-  const suppliedName = (image as Blob & { name?: unknown }).name;
-  return {
-    blob: image,
-    filename: typeof suppliedName === 'string' ? suppliedName : 'image',
-  };
 }
 
 /**

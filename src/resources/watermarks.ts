@@ -2,10 +2,15 @@ import { randomUUID } from 'node:crypto';
 import pLimit, { type LimitFunction } from 'p-limit';
 import type {
   WatermarkInput,
+  PdfWatermarkInput,
   WatermarkOptions,
   WatermarkResult,
+  PdfWatermarkResult,
+  ResultFor,
   WatermarkStatus,
   WatermarkMetadata,
+  WatermarkFileType,
+  FilterName,
   RequestOptions,
 } from '../types/index.js';
 import { VALID_FILTER_NAMES } from '../types/index.js';
@@ -18,18 +23,27 @@ import {
 } from '../errors/index.js';
 import type { BatchFailure, BatchSuccess } from '../errors/index.js';
 import type { SaferLayerClient } from '../client.js';
-import { prepareImage } from '../client.js';
+import { isPdf, prepareFile, readHead, PDF_HEADER_WINDOW, type FileInput } from '../files.js';
 import { sleep } from '../utils.js';
 
 const POLL_INTERVAL = 1000; // 1 second
-const DEFAULT_TIMEOUT = 300_000; // 5 minutes
+const DEFAULT_IMAGE_TIMEOUT = 300_000; // 5 minutes
+const DEFAULT_PDF_TIMEOUT = 900_000; // 15 minutes: a 50-page PDF takes minutes
 const MAX_CONCURRENCY = 20;
 
-/** What every input of one `create()` call shares while it runs. */
-interface BatchContext {
-  limit: LimitFunction;
+type AnyInput = WatermarkInput | PdfWatermarkInput;
+type AnyResult = WatermarkResult | PdfWatermarkResult;
+type Callbacks = WatermarkOptions<AnyInput>;
+
+/** One input, validated and classified, as it runs through the batch. */
+interface Job {
+  index: number;
+  fileType: WatermarkFileType;
+  file: FileInput;
+  text: string;
+  skipFilters?: FilterName[];
+  /** How long the input may take from submission to download */
   timeout: number;
-  requestOptions?: RequestOptions;
 }
 
 /** An input's failure, with its watermark ID once the API accepted it. */
@@ -44,49 +58,54 @@ export class Watermarks {
   constructor(private readonly client: SaferLayerClient) {}
 
   /**
-   * Watermark one or more images.
+   * Watermark one or more images and PDFs.
    *
-   * Queues all images for processing, polls for completion,
-   * and returns all results when done.
+   * Queues every input for processing, polls for completion, and returns
+   * all results, in input order, when done. Each input is either
+   * `{ image, text }` or `{ pdf, text }`; the result type follows: a
+   * `WatermarkResult` (with `image`) for an image, a `PdfWatermarkResult`
+   * (with `pdf`) for a PDF, discriminated by `fileType` in a mixed batch.
    *
    * Every input runs to its end independently: when some inputs fail (at
    * submission or during processing), the others are still polled and
    * downloaded, and the call rejects with a `PartialFailureError` carrying
    * both the finished `results` and the `failures`, each with its input index.
    *
+   * Inputs are validated before anything is sent: a `ValidationError` means
+   * nothing was submitted.
+   *
    * @example
    * ```typescript
    * const results = await client.watermarks.create({
    *   watermarks: [
    *     { image: './id-front.jpg', text: 'Provided by John Smith for ID verification only' },
-   *     { image: './id-back.jpg', text: 'Provided by John Smith for ID verification only' },
+   *     { pdf: './contract.pdf', text: 'Provided by John Smith for ID verification only' },
    *   ],
    *   onComplete: (id, result) => console.log(`Done: ${id}`),
    * });
    * ```
    */
-  async create(
-    options: WatermarkOptions,
+  async create<I extends AnyInput>(
+    options: WatermarkOptions<I>,
     requestOptions?: RequestOptions
-  ): Promise<WatermarkResult[]> {
-    const { watermarks } = options;
+  ): Promise<ResultFor<I>[]> {
+    // The callbacks receive the union; the downloads are checked against
+    // each input's type, which is what makes the ResultFor<I> casts sound.
+    const callbacks = options as unknown as Callbacks;
 
     // Validate all inputs first, so a malformed batch sends nothing
-    for (const input of watermarks) {
-      this.validateInput(input);
-    }
+    const jobs = options.watermarks.map((input, index) =>
+      this.toJob(input, index, requestOptions?.timeout)
+    );
+    await Promise.all(jobs.map(job => this.checkContent(job)));
 
-    const context: BatchContext = {
-      limit: pLimit(MAX_CONCURRENCY),
-      timeout: requestOptions?.timeout ?? DEFAULT_TIMEOUT,
-      requestOptions,
-    };
+    const limit = pLimit(MAX_CONCURRENCY);
 
     // Each input is submitted, polled and downloaded on its own, so one
     // rejected or failed input never discards the others, which the API
     // may already have accepted and billed.
     const outcomes = await Promise.allSettled(
-      watermarks.map((input, index) => this.process(input, index, options, context))
+      jobs.map(job => this.process(job, callbacks, limit, requestOptions))
     );
 
     const results: BatchSuccess[] = [];
@@ -110,7 +129,7 @@ export class Watermarks {
       throw new PartialFailureError(failures, results);
     }
 
-    return results.map(r => r.result);
+    return results.map(r => r.result as ResultFor<I>);
   }
 
   /**
@@ -132,24 +151,26 @@ export class Watermarks {
    * Rejects only with an InputFailure.
    */
   private async process(
-    input: WatermarkInput,
-    index: number,
-    callbacks: WatermarkOptions,
-    context: BatchContext
-  ): Promise<WatermarkResult> {
+    job: Job,
+    callbacks: Callbacks,
+    limit: LimitFunction,
+    requestOptions?: RequestOptions
+  ): Promise<AnyResult> {
+    const { index, fileType } = job;
     let watermarkId: string | undefined;
 
     try {
-      const submittedId = await context.limit(() => this.submit(input, context.requestOptions));
+      const submittedId = await limit(() => this.submit(job, requestOptions));
       watermarkId = submittedId;
 
       callbacks.onStatusChange?.(submittedId, {
         success: true,
         watermarkId: submittedId,
         status: 'queued',
+        fileType,
       }, index);
 
-      const result = await this.waitForResult(submittedId, index, callbacks, context);
+      const result = await this.waitForResult(submittedId, job, callbacks, limit, requestOptions);
       await callbacks.onComplete?.(submittedId, result, index);
       return result;
     } catch (error) {
@@ -170,16 +191,14 @@ export class Watermarks {
   /**
    * Upload one input and return the ID of the job the API created for it.
    */
-  private async submit(
-    input: WatermarkInput,
-    requestOptions?: RequestOptions
-  ): Promise<string> {
-    const formData = await this.buildFormData(input);
+  private async submit(job: Job, requestOptions?: RequestOptions): Promise<string> {
+    const formData = await this.buildFormData(job);
+    const path = job.fileType === 'pdf' ? '/api/watermarks/pdf' : '/api/watermarks';
 
     // One key per input, reused by every retry of its upload, so a retry
     // after a lost response cannot create (and bill) a second job.
     const response = await this.client.uploadFile(
-      '/api/watermarks',
+      path,
       formData,
       { ...requestOptions, headers: { 'Idempotency-Key': randomUUID() } }
     );
@@ -196,11 +215,12 @@ export class Watermarks {
    */
   private async waitForResult(
     watermarkId: string,
-    index: number,
-    callbacks: WatermarkOptions,
-    context: BatchContext
-  ): Promise<WatermarkResult> {
-    const { limit, timeout, requestOptions } = context;
+    job: Job,
+    callbacks: Callbacks,
+    limit: LimitFunction,
+    requestOptions?: RequestOptions
+  ): Promise<AnyResult> {
+    const { index, timeout } = job;
     const startTime = Date.now();
 
     while (true) {
@@ -226,12 +246,7 @@ export class Watermarks {
       callbacks.onStatusChange?.(watermarkId, status, index);
 
       if (status.status === 'failed') {
-        if (!status.error) {
-          throw new SaferLayerError(
-            `Watermark ${watermarkId} failed but the API sent no error details`
-          );
-        }
-        throw new SaferLayerError(status.error.message, status.error.statusCode);
+        throw processingError(watermarkId, status);
       }
 
       if (status.status !== 'completed') {
@@ -240,7 +255,7 @@ export class Watermarks {
 
       callbacks.onStatusChange?.(watermarkId, { ...status, status: 'downloading' }, index);
       try {
-        return await limit(() => this.download(watermarkId, requestOptions));
+        return await limit(() => this.download(watermarkId, job.fileType, requestOptions));
       } catch (error) {
         if (isTransient(error)) {
           continue;
@@ -251,21 +266,34 @@ export class Watermarks {
   }
 
   /**
-   * Download a completed watermark.
+   * Download a completed watermark. Its Content-Type says whether it is an
+   * image or a PDF, and must match what was submitted.
    */
   private async download(
     watermarkId: string,
+    expectedFileType: WatermarkFileType,
     requestOptions?: RequestOptions
-  ): Promise<WatermarkResult> {
+  ): Promise<AnyResult> {
     const response = await this.client.request<Response>(
       'GET',
       `/api/watermarks/${watermarkId}/download`,
       { ...requestOptions, parseJson: false }
     );
 
-    const imageBuffer = Buffer.from(await response.arrayBuffer());
-    const header = (name: string) => requireNumericHeader(response, name, watermarkId);
+    const contentType = response.headers.get('Content-Type');
+    const fileType = fileTypeOf(contentType);
+    if (fileType === undefined) {
+      throw new SaferLayerError(
+        `The download of watermark ${watermarkId} has an unexpected Content-Type: ${contentType ?? 'none'}`
+      );
+    }
+    if (fileType !== expectedFileType) {
+      throw new SaferLayerError(
+        `Watermark ${watermarkId} was submitted as ${describe(expectedFileType)} but downloaded as ${contentType}`
+      );
+    }
 
+    const header = (name: string) => requireNumericHeader(response, name, watermarkId);
     const metadata: WatermarkMetadata = {
       originalSize: {
         width: header('X-Original-Width'),
@@ -278,19 +306,47 @@ export class Watermarks {
       processingTime: header('X-Processing-Time'),
     };
 
+    if (fileType === 'pdf') {
+      const pageCount = header('X-Page-Count');
+      return {
+        fileType,
+        watermarkId,
+        pdf: Buffer.from(await response.arrayBuffer()),
+        metadata: { ...metadata, pageCount },
+      };
+    }
+
     return {
+      fileType,
       watermarkId,
-      image: imageBuffer,
+      image: Buffer.from(await response.arrayBuffer()),
       metadata,
     };
   }
 
   /**
-   * Validate a watermark input.
+   * Validate an input's shape and classify it as an image or a PDF.
    */
-  private validateInput(input: WatermarkInput): void {
-    if (!input.image) {
+  private toJob(input: AnyInput, index: number, timeout: number | undefined): Job {
+    // Read loosely: JavaScript callers can pass anything
+    const { image, pdf } = input as { image?: unknown; pdf?: unknown };
+
+    if (image !== undefined && pdf !== undefined) {
+      throw new ValidationError(
+        `watermarks[${index}] has both image and pdf; pass exactly one`
+      );
+    }
+    if (image === undefined && pdf === undefined) {
+      throw new ValidationError(`watermarks[${index}] needs an image or a pdf`);
+    }
+
+    const fileType: WatermarkFileType = pdf !== undefined ? 'pdf' : 'image';
+
+    if (fileType === 'image' && !image) {
       throw new ValidationError('Image is required', 'image');
+    }
+    if (fileType === 'pdf' && !pdf) {
+      throw new ValidationError('PDF is required', 'pdf');
     }
 
     if (!input.text) {
@@ -316,20 +372,50 @@ export class Watermarks {
         );
       }
     }
+
+    return {
+      index,
+      fileType,
+      file: (fileType === 'pdf' ? pdf : image) as FileInput,
+      text: input.text,
+      skipFilters: input.skipFilters,
+      timeout: timeout ?? (fileType === 'pdf' ? DEFAULT_PDF_TIMEOUT : DEFAULT_IMAGE_TIMEOUT),
+    };
+  }
+
+  /**
+   * Check that an input's content matches how it was passed: a `pdf` must
+   * be a PDF and an `image` must not be one. Only the first bytes are read.
+   */
+  private async checkContent(job: Job): Promise<void> {
+    const contentIsPdf = isPdf(await readHead(job.file));
+
+    if (job.fileType === 'pdf' && !contentIsPdf) {
+      throw new ValidationError(
+        `watermarks[${job.index}].pdf is not a PDF: no %PDF- header in its first ${PDF_HEADER_WINDOW} bytes`,
+        'pdf'
+      );
+    }
+    if (job.fileType === 'image' && contentIsPdf) {
+      throw new ValidationError(
+        `watermarks[${job.index}].image is a PDF; pass it as pdf instead`,
+        'image'
+      );
+    }
   }
 
   /**
    * Build FormData for watermark request.
    */
-  private async buildFormData(input: WatermarkInput): Promise<FormData> {
+  private async buildFormData(job: Job): Promise<FormData> {
     const formData = new FormData();
 
-    const { blob, filename } = await prepareImage(input.image);
-    formData.append('image', blob, filename);
-    formData.append('watermarkText', input.text);
+    const { blob, filename } = await prepareFile(job.file, job.fileType);
+    formData.append(job.fileType, blob, filename);
+    formData.append('watermarkText', job.text);
 
-    if (input.skipFilters && input.skipFilters.length > 0) {
-      formData.append('skipFilters', input.skipFilters.join(','));
+    if (job.skipFilters && job.skipFilters.length > 0) {
+      formData.append('skipFilters', job.skipFilters.join(','));
     }
 
     return formData;
@@ -348,6 +434,41 @@ function isTransient(error: unknown): boolean {
     return true;
   }
   return error instanceof SaferLayerError && error.status !== undefined && error.status >= 500;
+}
+
+/**
+ * The error a failed job reports. For a PDF, it names the failing page.
+ */
+function processingError(watermarkId: string, status: WatermarkStatus): SaferLayerError {
+  if (!status.error) {
+    return new SaferLayerError(
+      `Watermark ${watermarkId} failed but the API sent no error details`
+    );
+  }
+  const { message, statusCode, page } = status.error;
+  return new SaferLayerError(
+    page === undefined ? message : `Page ${page}: ${message}`,
+    statusCode
+  );
+}
+
+/**
+ * Classify a download by its Content-Type, or undefined if it is neither
+ * an image nor a PDF.
+ */
+function fileTypeOf(contentType: string | null): WatermarkFileType | undefined {
+  const mediaType = contentType?.split(';')[0].trim().toLowerCase();
+  if (mediaType === 'application/pdf') {
+    return 'pdf';
+  }
+  if (mediaType?.startsWith('image/')) {
+    return 'image';
+  }
+  return undefined;
+}
+
+function describe(fileType: WatermarkFileType): string {
+  return fileType === 'pdf' ? 'a PDF' : 'an image';
 }
 
 /**

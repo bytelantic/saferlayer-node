@@ -7,16 +7,22 @@ export type {
   SaferLayerClientOptions,
   RequestOptions,
   WatermarkInput,
+  PdfWatermarkInput,
   WatermarkOptions,
   
   // Results
   WatermarkResult,
+  PdfWatermarkResult,
+  ResultFor,
   WatermarkStatus,
+  WatermarkPageProgress,
   WatermarkMetadata,
+  PdfWatermarkMetadata,
   HealthCheckResponse,
   
   // Enums/Unions
   FilterName,
+  WatermarkFileType,
   WatermarkJobStatus,
   ImageSize,
 } from './types/index.js';

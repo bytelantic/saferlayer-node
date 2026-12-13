@@ -1,4 +1,4 @@
-import type { WatermarkResult } from '../types/index.js';
+import type { WatermarkResult, PdfWatermarkResult } from '../types/index.js';
 
 /**
  * Base error class for all SaferLayer errors.
@@ -176,8 +176,8 @@ export interface BatchFailure {
 export interface BatchSuccess {
   /** Index of the input in the original `watermarks` array passed to `create()` */
   index: number;
-  /** The finished watermark, already downloaded */
-  result: WatermarkResult;
+  /** The finished watermark, already downloaded; narrow it by `result.fileType` */
+  result: WatermarkResult | PdfWatermarkResult;
 }
 
 /**

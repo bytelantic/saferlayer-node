@@ -70,6 +70,7 @@ describe('Watermarks Resource', () => {
         }))
         .mockResolvedValueOnce(createMockResponse({
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',
@@ -119,6 +120,7 @@ describe('Watermarks Resource', () => {
         }))
         .mockResolvedValueOnce(createMockResponse({
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',
@@ -159,6 +161,7 @@ describe('Watermarks Resource', () => {
         return Promise.resolve(createMockResponse({
           body: { success: true, watermarkId: `wm_${(callCount % 2) + 1}`, status: 'completed' },
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',
@@ -200,6 +203,7 @@ describe('Watermarks Resource', () => {
         return Promise.resolve(createMockResponse({
           body: { success: true, watermarkId: 'wm_first', status: 'completed' },
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',
@@ -235,6 +239,7 @@ describe('Watermarks Resource', () => {
         }))
         .mockResolvedValueOnce(createMockResponse({
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',
@@ -272,6 +277,7 @@ describe('Watermarks Resource', () => {
         }))
         .mockResolvedValueOnce(createMockResponse({
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',
@@ -361,6 +367,7 @@ describe('Watermarks Resource', () => {
         }))
         .mockResolvedValueOnce(createMockResponse({
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',
@@ -417,6 +424,7 @@ describe('Watermarks Resource', () => {
         }))
         .mockResolvedValueOnce(createMockResponse({
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',
@@ -464,6 +472,7 @@ describe('Watermarks Resource', () => {
           if (url.includes('/download')) {
             return Promise.resolve(createMockResponse({
               headers: {
+                'Content-Type': 'image/png',
                 'X-Original-Width': '100',
                 'X-Original-Height': '100',
                 'X-Watermarked-Width': '100',
@@ -579,6 +588,7 @@ describe('Watermarks Resource', () => {
           if (url.includes('/download')) {
             return Promise.resolve(createMockResponse({
               headers: {
+                'Content-Type': 'image/png',
                 'X-Original-Width': '100',
                 'X-Original-Height': '100',
                 'X-Watermarked-Width': '100',
@@ -630,6 +640,7 @@ describe('Watermarks Resource', () => {
 
       const downloadResponse = createMockResponse({
         headers: {
+          'Content-Type': 'image/png',
           'X-Original-Width': '800',
           'X-Original-Height': '600',
           'X-Watermarked-Width': '1200',
@@ -673,6 +684,7 @@ describe('Watermarks Resource', () => {
         .mockResolvedValue(createMockResponse({
           body: { success: true, watermarkId: 'wm_0', status: 'completed' },
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',
@@ -715,6 +727,7 @@ describe('Watermarks Resource', () => {
         }))
         .mockResolvedValue(createMockResponse({
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',
@@ -755,6 +768,7 @@ describe('Watermarks Resource', () => {
         }))
         .mockResolvedValue(createMockResponse({
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',
@@ -786,6 +800,7 @@ describe('Watermarks Resource', () => {
         .mockResolvedValue(createMockResponse({
           body: { success: true, watermarkId: 'wm_0', status: 'completed' },
           headers: {
+            'Content-Type': 'image/png',
             'X-Original-Width': '100',
             'X-Original-Height': '100',
             'X-Watermarked-Width': '100',

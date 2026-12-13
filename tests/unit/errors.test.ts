@@ -157,6 +157,7 @@ describe('Error Classes', () => {
 
   describe('PartialFailureError', () => {
     const result = (watermarkId: string): WatermarkResult => ({
+      fileType: 'image',
       watermarkId,
       image: Buffer.from('png'),
       metadata: {

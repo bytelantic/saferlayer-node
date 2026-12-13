@@ -9,6 +9,11 @@ export type FilterName = 'isoline' | 'bulge';
 export const VALID_FILTER_NAMES: readonly FilterName[] = ['isoline', 'bulge'] as const;
 
 /**
+ * The kinds of file the API watermarks.
+ */
+export type WatermarkFileType = 'image' | 'pdf';
+
+/**
  * Image dimensions.
  */
 export interface ImageSize {
@@ -26,6 +31,15 @@ export interface WatermarkMetadata {
   watermarkedSize: ImageSize;
   /** Processing time in milliseconds */
   processingTime: number;
+}
+
+/**
+ * Metadata returned after watermarking a PDF. The sizes are those the API
+ * reports for the document's pages.
+ */
+export interface PdfWatermarkMetadata extends WatermarkMetadata {
+  /** Number of pages watermarked; each page uses one watermark */
+  pageCount: number;
 }
 
 /**
@@ -52,16 +66,50 @@ export interface WatermarkInput {
 }
 
 /**
+ * Options for a single PDF to watermark.
+ * Limits: 50 MB, 50 pages, not encrypted. Each page uses one watermark.
+ */
+export interface PdfWatermarkInput {
+  /**
+   * PDF file to watermark.
+   * Can be a Buffer, File, Blob, or a path string (Node.js only).
+   * It is recognized by its content (a `%PDF-` header), not its name.
+   */
+  pdf: Buffer | Blob | string;
+
+  /**
+   * Text to display as watermark on every page.
+   * @maxLength 100
+   */
+  text: string;
+
+  /**
+   * Filters to skip during processing.
+   * @example ['isoline'] or ['isoline', 'bulge']
+   */
+  skipFilters?: FilterName[];
+}
+
+/**
+ * The result type `watermarks.create()` returns for an input type: a
+ * `PdfWatermarkResult` for a `PdfWatermarkInput`, a `WatermarkResult` for a
+ * `WatermarkInput`, and the union of both for a mixed batch.
+ */
+export type ResultFor<I extends WatermarkInput | PdfWatermarkInput> =
+  I extends PdfWatermarkInput ? PdfWatermarkResult : WatermarkResult;
+
+/**
  * Options for watermark batch processing.
  */
-export interface WatermarkOptions {
+export interface WatermarkOptions<I extends WatermarkInput | PdfWatermarkInput = WatermarkInput> {
   /**
-   * Array of watermarks to create.
+   * Array of watermarks to create: images, PDFs, or a mix of both.
    */
-  watermarks: WatermarkInput[];
+  watermarks: I[];
   
   /**
-   * Callback fired when a job's status changes.
+   * Callback fired when a job's status changes. For a PDF, `status.pages`
+   * reports how many pages are done.
    * @param watermarkId - The watermark job ID
    * @param status - The current status
    * @param index - The index of the image in the input array
@@ -76,7 +124,7 @@ export interface WatermarkOptions {
    * @param result - The completed watermark result
    * @param index - The index of the image in the input array
    */
-  onComplete?: (watermarkId: string, result: WatermarkResult, index: number) => void | Promise<void>;
+  onComplete?: (watermarkId: string, result: ResultFor<I>, index: number) => void | Promise<void>;
   
   /**
    * Callback fired when a job the API accepted fails: processing failed,
@@ -104,6 +152,18 @@ export interface WatermarkOptions {
 export type WatermarkJobStatus = 'queued' | 'processing' | 'completed' | 'downloading' | 'failed';
 
 /**
+ * Page progress of a PDF job.
+ */
+export interface WatermarkPageProgress {
+  /** Pages watermarked so far */
+  completed: number;
+  /** Pages in the document */
+  total: number;
+  /** Pages that failed; any failed page fails the whole PDF */
+  failed: number;
+}
+
+/**
  * Status response from the async watermark endpoint.
  */
 export interface WatermarkStatus {
@@ -115,28 +175,51 @@ export interface WatermarkStatus {
   status: WatermarkJobStatus;
   /** Internal job state */
   state?: string;
+  /** Whether the job watermarks an image or a PDF */
+  fileType: WatermarkFileType;
+  /** Page progress (PDF jobs only) */
+  pages?: WatermarkPageProgress;
   /** Result data (only present when status is 'completed') */
   result?: {
     outputObjectKey: string;
-    metadata: WatermarkMetadata;
+    fileType: WatermarkFileType;
+    metadata: WatermarkMetadata & { pageCount?: number };
   };
   /** Error info (only present when status is 'failed') */
   error?: {
     message: string;
     statusCode: number;
+    /** The 1-based page that failed (PDF jobs only) */
+    page?: number;
   };
 }
 
 /**
- * Result from a successful watermark operation.
+ * Result from a successful image watermark operation.
  */
 export interface WatermarkResult {
+  /** Discriminates image results from PDF results in a mixed batch */
+  fileType: 'image';
   /** Unique identifier for the watermark job */
   watermarkId: string;
   /** Watermarked image as a Buffer */
   image: Buffer;
   /** Image metadata */
   metadata: WatermarkMetadata;
+}
+
+/**
+ * Result from a successful PDF watermark operation.
+ */
+export interface PdfWatermarkResult {
+  /** Discriminates PDF results from image results in a mixed batch */
+  fileType: 'pdf';
+  /** Unique identifier for the watermark job */
+  watermarkId: string;
+  /** Watermarked PDF as a Buffer */
+  pdf: Buffer;
+  /** PDF metadata, including the page count */
+  metadata: PdfWatermarkMetadata;
 }
 
 /**
@@ -159,7 +242,7 @@ export interface HealthCheckResponse {
 export interface SaferLayerClientOptions {
   /**
    * API key for authentication.
-   * Format: sl_live_[64 hexadecimal characters]
+   * Format: sk_ followed by 32 hexadecimal characters
    * @default process.env.SAFERLAYER_API_KEY
    */
   apiKey?: string;
@@ -190,7 +273,11 @@ export interface SaferLayerClientOptions {
 export interface RequestOptions {
   /** Override max retries for this request */
   maxRetries?: number;
-  /** Override timeout for this request */
+  /**
+   * Override timeout for this request, in milliseconds. For
+   * `watermarks.create()` it also bounds how long each input may take to
+   * finish; when unset there, images get 5 minutes and PDFs 15 minutes.
+   */
   timeout?: number;
   /** AbortSignal for request cancellation */
   signal?: AbortSignal;
