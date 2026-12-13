@@ -663,6 +663,45 @@ describe('Watermarks Resource', () => {
     });
   });
 
+  describe('Idempotency', () => {
+    it('sends a distinct UUID Idempotency-Key with each input\'s upload', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+
+      const mockFetch = vi.fn()
+        .mockResolvedValueOnce(createMockResponse({ body: { watermarkId: 'wm_0', status: 'queued' } }))
+        .mockResolvedValueOnce(createMockResponse({ body: { watermarkId: 'wm_1', status: 'queued' } }))
+        .mockResolvedValue(createMockResponse({
+          body: { success: true, watermarkId: 'wm_0', status: 'completed' },
+          headers: {
+            'X-Original-Width': '100',
+            'X-Original-Height': '100',
+            'X-Watermarked-Width': '100',
+            'X-Watermarked-Height': '100',
+            'X-Processing-Time': '500',
+          },
+        }));
+
+      vi.stubGlobal('fetch', mockFetch);
+
+      await client.watermarks.create({
+        watermarks: [
+          { image: MINIMAL_PNG_BUFFER, text: 'first' },
+          { image: MINIMAL_PNG_BUFFER, text: 'second' },
+        ],
+      });
+
+      const keys = mockFetch.mock.calls
+        .filter(call => call[1]?.method === 'POST')
+        .map(call => call[1].headers['Idempotency-Key']);
+
+      expect(keys).toHaveLength(2);
+      for (const key of keys) {
+        expect(key).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      }
+      expect(new Set(keys).size).toBe(2);
+    });
+  });
+
   describe('Multipart Upload', () => {
     it('names the upload part by the real file basename and sniffs its MIME type from a file path', async () => {
       const client = new SaferLayerClient({ apiKey: 'key' });

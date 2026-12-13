@@ -8,6 +8,9 @@ import type {
 import {
   SaferLayerError,
   parseErrorResponse,
+  readErrorBody,
+  errorFromResponse,
+  IDEMPOTENCY_IN_PROGRESS,
   MaxRetriesExceededError,
 } from './errors/index.js';
 import { Watermarks } from './resources/watermarks.js';
@@ -73,7 +76,13 @@ export class SaferLayerClient {
 
   /**
    * Make an authenticated request to the API.
-   * Handles retries with exponential backoff for 503 and 5xx errors.
+   * Handles retries with exponential backoff for 503 and 5xx errors and
+   * network failures, honoring Retry-After when the server sends it.
+   *
+   * A 409 with code `IDEMPOTENCY_IN_PROGRESS` means the server is still
+   * submitting an earlier attempt that carried the same Idempotency-Key.
+   * That is not a failure, so it is retried after its Retry-After without
+   * using up `maxRetries`, for at most `timeout` milliseconds.
    */
   async request<T = unknown>(
     method: string,
@@ -95,8 +104,10 @@ export class SaferLayerClient {
 
     const url = new URL(path, this.apiUrl).toString();
     let lastError: Error | null = null;
+    let attempt = 0;
+    let inProgressSince: number | undefined;
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    while (true) {
       try {
         // Create abort controller for timeout
         const controller = new AbortController();
@@ -127,24 +138,31 @@ export class SaferLayerClient {
           return response as unknown as T;
         }
 
-        // Get retry-after header for 503
         const retryAfterHeader = response.headers.get('Retry-After');
         const retryAfter = retryAfterHeader ? parseInt(retryAfterHeader, 10) : undefined;
 
-        // Check if we should retry
-        const shouldRetry = (response.status === 503 || response.status >= 500) && attempt < maxRetries;
-
-        if (shouldRetry) {
+        if (response.status >= 500 && attempt < maxRetries) {
           const delay = retryAfter
             ? retryAfter * 1000
             : this.retryDelay * Math.pow(2, attempt);
-          
+
           await sleep(delay);
+          attempt++;
           continue;
         }
 
+        const errorBody = await readErrorBody(response);
+
+        if (response.status === 409 && errorBody?.code === IDEMPOTENCY_IN_PROGRESS) {
+          inProgressSince ??= Date.now();
+          if (Date.now() - inProgressSince < timeout) {
+            await sleep(retryAfter ? retryAfter * 1000 : this.retryDelay);
+            continue;
+          }
+        }
+
         // Not retryable or out of retries - throw appropriate error
-        await parseErrorResponse(response, retryAfter);
+        throw errorFromResponse(response, errorBody, retryAfter);
 
       } catch (error) {
         if (error instanceof SaferLayerError) {
@@ -161,12 +179,13 @@ export class SaferLayerClient {
 
         // Network or other error - retry if we have retries left
         lastError = error instanceof Error ? error : new Error(String(error));
-        
-        if (attempt < maxRetries) {
-          const delay = this.retryDelay * Math.pow(2, attempt);
-          await sleep(delay);
-          continue;
+
+        if (attempt >= maxRetries) {
+          break;
         }
+
+        await sleep(this.retryDelay * Math.pow(2, attempt));
+        attempt++;
       }
     }
 
@@ -230,87 +249,20 @@ export class SaferLayerClient {
   /**
    * Upload a file with form data.
    * Returns the raw Response for handling binary data.
+   *
+   * Retries like `request()`. Every retry re-sends the same `headers`, so an
+   * `Idempotency-Key` passed here covers all attempts of the upload.
    */
   async uploadFile(
     path: string,
     formData: FormData,
-    options: RequestOptions = {}
+    options: RequestOptions & { headers?: Record<string, string> } = {}
   ): Promise<Response> {
-    const {
-      maxRetries = this.maxRetries,
-      timeout = this.timeout,
-      signal,
-    } = options;
-
-    const url = new URL(path, this.apiUrl).toString();
-    let lastError: Error | null = null;
-
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeout);
-
-        const combinedSignal = signal
-          ? combineSignals(signal, controller.signal)
-          : controller.signal;
-
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'X-Api-Key': this.apiKey,
-          },
-          body: formData,
-          signal: combinedSignal,
-        });
-
-        clearTimeout(timeoutId);
-
-        if (response.ok) {
-          return response;
-        }
-
-        const retryAfterHeader = response.headers.get('Retry-After');
-        const retryAfter = retryAfterHeader ? parseInt(retryAfterHeader, 10) : undefined;
-
-        const shouldRetry = (response.status === 503 || response.status >= 500) && attempt < maxRetries;
-
-        if (shouldRetry) {
-          const delay = retryAfter
-            ? retryAfter * 1000
-            : this.retryDelay * Math.pow(2, attempt);
-          
-          await sleep(delay);
-          continue;
-        }
-
-        await parseErrorResponse(response, retryAfter);
-
-      } catch (error) {
-        if (error instanceof SaferLayerError) {
-          throw error;
-        }
-
-        if (error instanceof Error && error.name === 'AbortError') {
-          if (signal?.aborted) {
-            throw new SaferLayerError('Request was cancelled');
-          }
-          throw new SaferLayerError(`Request timed out after ${timeout}ms`);
-        }
-
-        lastError = error instanceof Error ? error : new Error(String(error));
-        
-        if (attempt < maxRetries) {
-          const delay = this.retryDelay * Math.pow(2, attempt);
-          await sleep(delay);
-          continue;
-        }
-      }
-    }
-
-    throw new MaxRetriesExceededError(
-      `Failed after ${maxRetries + 1} attempts: ${lastError?.message ?? 'Unknown error'}`,
-      maxRetries + 1
-    );
+    return await this.request<Response>('POST', path, {
+      ...options,
+      body: formData,
+      parseJson: false,
+    });
   }
 }
 

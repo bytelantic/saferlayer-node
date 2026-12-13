@@ -1,6 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { SaferLayerClient, prepareImage, sniffImageMimeType } from '../../src/client.js';
-import { MaxRetriesExceededError, SaferLayerError, AuthenticationError } from '../../src/errors/index.js';
+import {
+  MaxRetriesExceededError,
+  SaferLayerError,
+  AuthenticationError,
+  NotReadyError,
+  QuotaExceededError,
+  PayloadTooLargeError,
+} from '../../src/errors/index.js';
 import {
   mockFetchResponse,
   mockFetchSequence,
@@ -397,6 +404,140 @@ describe('SaferLayerClient', () => {
       const response = await promise;
       expect(mockFetch).toHaveBeenCalledTimes(2);
       expect(response.ok).toBe(true);
+    });
+
+    it('sends caller headers such as Idempotency-Key alongside the API key', async () => {
+      const mockFetch = mockFetchResponse({ body: { watermarkId: 'wm_123' } });
+
+      const client = new SaferLayerClient({ apiKey: 'upload_key' });
+      await client.uploadFile('/api/upload', new FormData(), {
+        headers: { 'Idempotency-Key': 'key-1' },
+      });
+
+      expect(mockFetch.mock.calls[0][1].headers).toEqual({
+        'X-Api-Key': 'upload_key',
+        'Idempotency-Key': 'key-1',
+      });
+    });
+
+    it('re-sends the same Idempotency-Key on every retry', async () => {
+      const mockFetch = mockFetchSequence([
+        { ok: false, status: 503, body: { error: 'Overloaded' } },
+        { ok: false, status: 502, body: { error: 'Bad gateway' } },
+        { ok: true, status: 200, body: { watermarkId: 'wm_123' } },
+      ]);
+
+      const client = new SaferLayerClient({ apiKey: 'key', maxRetries: 2 });
+      const promise = client.uploadFile('/api/upload', new FormData(), {
+        headers: { 'Idempotency-Key': 'key-1' },
+      });
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.advanceTimersByTimeAsync(2000);
+      await promise;
+
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      for (const call of mockFetch.mock.calls) {
+        expect(call[1].headers['Idempotency-Key']).toBe('key-1');
+      }
+    });
+
+    it('waits Retry-After and replays on 409 IDEMPOTENCY_IN_PROGRESS without using up retries', async () => {
+      const inProgress = {
+        ok: false,
+        status: 409,
+        headers: { 'Retry-After': '1' },
+        body: {
+          success: false,
+          code: 'IDEMPOTENCY_IN_PROGRESS',
+          error: 'A request with this Idempotency-Key is still being submitted',
+        },
+      };
+      const mockFetch = mockFetchSequence([
+        inProgress,
+        inProgress,
+        { ok: true, status: 200, body: { watermarkId: 'wm_123' } },
+      ]);
+
+      // maxRetries: 0 proves the replays do not draw on the retry budget.
+      const client = new SaferLayerClient({ apiKey: 'key', maxRetries: 0 });
+      const promise = client.uploadFile('/api/upload', new FormData(), {
+        headers: { 'Idempotency-Key': 'key-1' },
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      const response = await promise;
+
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(await response.json()).toEqual({ watermarkId: 'wm_123' });
+      for (const call of mockFetch.mock.calls) {
+        expect(call[1].headers['Idempotency-Key']).toBe('key-1');
+      }
+    });
+
+    it('gives up on IDEMPOTENCY_IN_PROGRESS after the request timeout with the code attached', async () => {
+      mockFetchResponse({
+        ok: false,
+        status: 409,
+        headers: { 'Retry-After': '1' },
+        body: {
+          success: false,
+          code: 'IDEMPOTENCY_IN_PROGRESS',
+          error: 'Still being submitted',
+        },
+      });
+
+      const client = new SaferLayerClient({ apiKey: 'key', timeout: 3000 });
+      const promise = client.uploadFile('/api/upload', new FormData(), {
+        headers: { 'Idempotency-Key': 'key-1' },
+      });
+      const outcome = promise.catch((e: unknown) => e);
+
+      await vi.advanceTimersByTimeAsync(5000);
+      const error = await outcome;
+
+      expect(error).toBeInstanceOf(SaferLayerError);
+      expect(error).not.toBeInstanceOf(NotReadyError);
+      expect(error).toMatchObject({ status: 409, code: 'IDEMPOTENCY_IN_PROGRESS' });
+    });
+
+    it('does not retry a 409 that is not IDEMPOTENCY_IN_PROGRESS', async () => {
+      const mockFetch = mockFetchResponse({
+        ok: false,
+        status: 409,
+        body: { success: false, error: 'Conflict' },
+      });
+
+      const client = new SaferLayerClient({ apiKey: 'key' });
+
+      await expect(client.uploadFile('/api/upload', new FormData())).rejects.toThrow(NotReadyError);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not retry a 402 or a 413', async () => {
+      const mockFetch = mockFetchSequence([
+        {
+          ok: false,
+          status: 402,
+          body: { success: false, code: 'QUOTA_EXCEEDED', error: 'Quota', trialQuota: 0, required: 1 },
+        },
+        { ok: false, status: 413, body: { success: false, error: 'Too large' } },
+      ]);
+
+      const client = new SaferLayerClient({ apiKey: 'key' });
+
+      await expect(client.uploadFile('/api/upload', new FormData())).rejects.toThrow(QuotaExceededError);
+      await expect(client.uploadFile('/api/upload', new FormData())).rejects.toThrow(PayloadTooLargeError);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
     });
   });
 });

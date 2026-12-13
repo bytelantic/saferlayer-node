@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type {
   WatermarkInput,
   WatermarkOptions,
@@ -59,11 +60,13 @@ export class Watermarks {
     
     const queuePromises = watermarks.map((input, index) => limit(async () => {
       const formData = await this.buildFormData(input);
-      
+
+      // One key per input, reused by every retry of its upload, so a retry
+      // after a lost response cannot create (and bill) a second job.
       const response = await this.client.uploadFile(
         '/api/watermarks',
         formData,
-        requestOptions
+        { ...requestOptions, headers: { 'Idempotency-Key': randomUUID() } }
       );
 
       const data = await response.json() as { watermarkId: string; status: string };
