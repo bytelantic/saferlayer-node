@@ -12,6 +12,7 @@ import {
   errorFromResponse,
   IDEMPOTENCY_IN_PROGRESS,
   MaxRetriesExceededError,
+  TimeoutError,
 } from './errors/index.js';
 import { Watermarks } from './resources/watermarks.js';
 import { Health } from './resources/health.js';
@@ -174,7 +175,7 @@ export class SaferLayerClient {
           if (signal?.aborted) {
             throw new SaferLayerError('Request was cancelled');
           }
-          throw new SaferLayerError(`Request timed out after ${timeout}ms`);
+          throw new TimeoutError(`Request timed out after ${timeout}ms`, timeout);
         }
 
         // Network or other error - retry if we have retries left
@@ -237,7 +238,7 @@ export class SaferLayerClient {
         if (signal?.aborted) {
           throw new SaferLayerError('Request was cancelled');
         }
-        throw new SaferLayerError(`Request timed out after ${timeout}ms`);
+        throw new TimeoutError(`Request timed out after ${timeout}ms`, timeout);
       }
 
       throw new SaferLayerError(

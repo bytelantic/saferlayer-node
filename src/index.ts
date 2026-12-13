@@ -38,7 +38,7 @@ export {
   PartialFailureError,
 } from './errors/index.js';
 
-export type { BatchFailure } from './errors/index.js';
+export type { BatchFailure, BatchSuccess } from './errors/index.js';
 
 // Resources (for advanced usage)
 export { Watermarks } from './resources/watermarks.js';

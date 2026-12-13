@@ -1,3 +1,5 @@
+import type { WatermarkResult } from '../types/index.js';
+
 /**
  * Base error class for all SaferLayer errors.
  */
@@ -152,40 +154,64 @@ export class MaxRetriesExceededError extends SaferLayerError {
 }
 
 /**
- * A single job's failure within a batch `watermarks.create()` call.
+ * An input that failed within a batch `watermarks.create()` call.
  */
 export interface BatchFailure {
   /** Index of the input in the original `watermarks` array passed to `create()` */
   index: number;
-  /** The watermark job ID that failed */
-  watermarkId: string;
-  /** The underlying error reported for this job */
+  /**
+   * The watermark job ID, or undefined when the API rejected the input at
+   * submission (for example a 402, 413 or 400): no job exists for it and it
+   * was not billed.
+   */
+  watermarkId?: string;
+  /** The underlying error reported for this input */
   error: Error;
 }
 
 /**
- * Error thrown when one or more jobs in a batch `watermarks.create()` call fail.
+ * An input that succeeded within a batch `watermarks.create()` call that
+ * also had failures.
+ */
+export interface BatchSuccess {
+  /** Index of the input in the original `watermarks` array passed to `create()` */
+  index: number;
+  /** The finished watermark, already downloaded */
+  result: WatermarkResult;
+}
+
+/**
+ * Error thrown when one or more inputs of a batch `watermarks.create()` call
+ * fail, at submission or during processing.
  *
- * `create()` never returns a partial result array: doing so would silently
- * shift every subsequent result to the wrong input index. When any job
- * fails, this error is thrown instead, carrying every failure (index,
- * watermarkId, and underlying error) so callers can handle them
- * programmatically. Successes and failures are also reported incrementally
- * via the `onComplete` and `onError` callbacks, which still receive the
- * original input index.
+ * Every input still runs to its end first, so inputs the API accepted (and
+ * billed) are polled and downloaded even when others failed. `results` holds
+ * those finished watermarks and `failures` the rest, both tagged with their
+ * input index: there is no positional array whose entries could shift onto
+ * the wrong input. In a product where the watermark text names the intended
+ * recipient, a shifted result would mean a document going out watermarked
+ * for the wrong person.
+ *
+ * The same outcomes are reported as they happen through the `onComplete`,
+ * `onError` and `onSubmitError` callbacks, which also receive the index.
  */
 export class PartialFailureError extends SaferLayerError {
-  /** Every failure that occurred in the batch, sorted by input index */
+  /** Every input that failed, sorted by input index */
   readonly failures: BatchFailure[];
+  /** Every input that succeeded, sorted by input index */
+  readonly results: BatchSuccess[];
 
-  constructor(failures: BatchFailure[]) {
-    const sorted = [...failures].sort((a, b) => a.index - b.index);
-    const summary = sorted
-      .map(f => `index ${f.index} (${f.watermarkId}): ${f.error.message}`)
+  constructor(failures: BatchFailure[], results: BatchSuccess[]) {
+    const sortedFailures = [...failures].sort((a, b) => a.index - b.index);
+    const sortedResults = [...results].sort((a, b) => a.index - b.index);
+    const total = sortedFailures.length + sortedResults.length;
+    const summary = sortedFailures
+      .map(f => `index ${f.index} (${f.watermarkId ?? 'not submitted'}): ${f.error.message}`)
       .join('; ');
-    super(`${sorted.length} of the batch watermark job(s) failed - ${summary}`);
+    super(`${sortedFailures.length} of ${total} watermark input(s) failed - ${summary}`);
     this.name = 'PartialFailureError';
-    this.failures = sorted;
+    this.failures = sortedFailures;
+    this.results = sortedResults;
   }
 }
 

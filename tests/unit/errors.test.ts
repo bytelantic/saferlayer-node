@@ -10,8 +10,10 @@ import {
   MaxRetriesExceededError,
   QuotaExceededError,
   PayloadTooLargeError,
+  PartialFailureError,
   parseErrorResponse,
 } from '../../src/errors/index.js';
+import type { WatermarkResult } from '../../src/types/index.js';
 
 describe('Error Classes', () => {
   describe('SaferLayerError', () => {
@@ -150,6 +152,40 @@ describe('Error Classes', () => {
       expect(error.name).toBe('PayloadTooLargeError');
       expect(error.status).toBe(413);
       expect(error.message).toBe('PDF has 61 pages; the limit is 50');
+    });
+  });
+
+  describe('PartialFailureError', () => {
+    const result = (watermarkId: string): WatermarkResult => ({
+      watermarkId,
+      image: Buffer.from('png'),
+      metadata: {
+        originalSize: { width: 1, height: 1 },
+        watermarkedSize: { width: 1, height: 1 },
+        processingTime: 1,
+      },
+    });
+
+    it('sorts failures and results by input index and summarizes every failure', () => {
+      const error = new PartialFailureError(
+        [
+          { index: 3, watermarkId: 'wm_3', error: new Error('Processing failed') },
+          { index: 1, error: new Error('Trial quota exceeded') },
+        ],
+        [
+          { index: 2, result: result('wm_2') },
+          { index: 0, result: result('wm_0') },
+        ]
+      );
+
+      expect(error).toBeInstanceOf(SaferLayerError);
+      expect(error.name).toBe('PartialFailureError');
+      expect(error.failures.map(f => f.index)).toEqual([1, 3]);
+      expect(error.results.map(r => r.index)).toEqual([0, 2]);
+      expect(error.message).toBe(
+        '2 of 4 watermark input(s) failed - index 1 (not submitted): Trial quota exceeded; ' +
+        'index 3 (wm_3): Processing failed'
+      );
     });
   });
 

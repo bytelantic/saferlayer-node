@@ -7,6 +7,7 @@ import {
   NotReadyError,
   QuotaExceededError,
   PayloadTooLargeError,
+  TimeoutError,
 } from '../../src/errors/index.js';
 import {
   mockFetchResponse,
@@ -318,7 +319,10 @@ describe('SaferLayerClient', () => {
 
       const client = new SaferLayerClient({ apiKey: 'key', timeout: 50 });
 
-      await expect(client.request('GET', '/test')).rejects.toThrow(/timed out/i);
+      const error = await client.request('GET', '/test').catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(TimeoutError);
+      expect((error as TimeoutError).message).toBe('Request timed out after 50ms');
+      expect((error as TimeoutError).timeoutMs).toBe(50);
 
       vi.useFakeTimers();
     }, 10000); // 10 second timeout for this test

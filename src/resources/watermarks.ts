@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import pLimit, { type LimitFunction } from 'p-limit';
 import type {
   WatermarkInput,
   WatermarkOptions,
@@ -8,15 +9,33 @@ import type {
   RequestOptions,
 } from '../types/index.js';
 import { VALID_FILTER_NAMES } from '../types/index.js';
-import { ValidationError, TimeoutError, SaferLayerError, PartialFailureError } from '../errors/index.js';
-import type { BatchFailure } from '../errors/index.js';
+import {
+  ValidationError,
+  TimeoutError,
+  SaferLayerError,
+  MaxRetriesExceededError,
+  PartialFailureError,
+} from '../errors/index.js';
+import type { BatchFailure, BatchSuccess } from '../errors/index.js';
 import type { SaferLayerClient } from '../client.js';
 import { prepareImage } from '../client.js';
 import { sleep } from '../utils.js';
-import pLimit from 'p-limit';
+
 const POLL_INTERVAL = 1000; // 1 second
 const DEFAULT_TIMEOUT = 300_000; // 5 minutes
 const MAX_CONCURRENCY = 20;
+
+/** What every input of one `create()` call shares while it runs. */
+interface BatchContext {
+  limit: LimitFunction;
+  timeout: number;
+  requestOptions?: RequestOptions;
+}
+
+/** An input's failure, with its watermark ID once the API accepted it. */
+class InputFailure {
+  constructor(readonly error: Error, readonly watermarkId?: string) {}
+}
 
 /**
  * Resource for creating watermarks.
@@ -26,9 +45,14 @@ export class Watermarks {
 
   /**
    * Watermark one or more images.
-   * 
+   *
    * Queues all images for processing, polls for completion,
    * and returns all results when done.
+   *
+   * Every input runs to its end independently: when some inputs fail (at
+   * submission or during processing), the others are still polled and
+   * downloaded, and the call rejects with a `PartialFailureError` carrying
+   * both the finished `results` and the `failures`, each with its input index.
    *
    * @example
    * ```typescript
@@ -45,113 +69,48 @@ export class Watermarks {
     options: WatermarkOptions,
     requestOptions?: RequestOptions
   ): Promise<WatermarkResult[]> {
-    const { watermarks, onStatusChange, onComplete, onError } = options;
-    
-    // Validate all inputs first
+    const { watermarks } = options;
+
+    // Validate all inputs first, so a malformed batch sends nothing
     for (const input of watermarks) {
       this.validateInput(input);
     }
 
-    const timeout = requestOptions?.timeout ?? DEFAULT_TIMEOUT;
-    const limit = pLimit(MAX_CONCURRENCY);
+    const context: BatchContext = {
+      limit: pLimit(MAX_CONCURRENCY),
+      timeout: requestOptions?.timeout ?? DEFAULT_TIMEOUT,
+      requestOptions,
+    };
 
-    // Queue all jobs in parallel (max 20 concurrent)
-    const jobs: Array<{ input: WatermarkInput; watermarkId: string; index: number }> = [];
-    
-    const queuePromises = watermarks.map((input, index) => limit(async () => {
-      const formData = await this.buildFormData(input);
+    // Each input is submitted, polled and downloaded on its own, so one
+    // rejected or failed input never discards the others, which the API
+    // may already have accepted and billed.
+    const outcomes = await Promise.allSettled(
+      watermarks.map((input, index) => this.process(input, index, options, context))
+    );
 
-      // One key per input, reused by every retry of its upload, so a retry
-      // after a lost response cannot create (and bill) a second job.
-      const response = await this.client.uploadFile(
-        '/api/watermarks',
-        formData,
-        { ...requestOptions, headers: { 'Idempotency-Key': randomUUID() } }
-      );
-
-      const data = await response.json() as { watermarkId: string; status: string };
-      const job = { input, watermarkId: data.watermarkId, index };
-      jobs.push(job);
-      
-      onStatusChange?.(data.watermarkId, {
-        success: true,
-        watermarkId: data.watermarkId,
-        status: 'queued',
-      }, index);
-    }));
-
-    await Promise.all(queuePromises);
-
-    // Poll for all completions in parallel
-    const results: Array<{ result: WatermarkResult; index: number }> = [];
-    const pending = new Map(jobs.map(j => [j.watermarkId, j.index]));
-    const errors = new Map<string, Error>();
-    const startTime = Date.now();
-
-    while (pending.size > 0) {
-      if (Date.now() - startTime > timeout) {
-        const remaining = Array.from(pending.keys());
-        throw new TimeoutError(
-          `Timed out waiting for ${remaining.length} job(s): ${remaining.join(', ')}`,
-          timeout
-        );
+    const results: BatchSuccess[] = [];
+    const failures: BatchFailure[] = [];
+    outcomes.forEach((outcome, index) => {
+      if (outcome.status === 'fulfilled') {
+        results.push({ index, result: outcome.value });
+        return;
       }
+      if (!(outcome.reason instanceof InputFailure)) {
+        throw outcome.reason;
+      }
+      failures.push({
+        index,
+        watermarkId: outcome.reason.watermarkId,
+        error: outcome.reason.error,
+      });
+    });
 
-      await sleep(POLL_INTERVAL);
-
-      // Poll all pending jobs in parallel
-      const pollPromises = Array.from(pending.entries()).map(([watermarkId, index]) => 
-        limit(async () => {
-          try {
-            const status = await this.getStatus(watermarkId, requestOptions);
-            onStatusChange?.(watermarkId, status, index);
-
-            if (status.status === 'completed') {
-              onStatusChange?.(watermarkId, { ...status, status: 'downloading' }, index);
-              const result = await this.download(watermarkId, requestOptions);
-              results.push({ result, index });
-              pending.delete(watermarkId);
-              await onComplete?.(watermarkId, result, index);
-            } else if (status.status === 'failed') {
-              const error = new SaferLayerError(
-                status.error?.message ?? 'Watermark processing failed',
-                status.error?.statusCode
-              );
-              errors.set(watermarkId, error);
-              pending.delete(watermarkId);
-              onError?.(watermarkId, error, index);
-            }
-          } catch {
-            // Ignore transient errors during polling, will retry
-          }
-        })
-      );
-
-      await Promise.all(pollPromises);
+    if (failures.length > 0) {
+      throw new PartialFailureError(failures, results);
     }
 
-    // If any job failed, throw an aggregated error naming every failure.
-    // We never return a partial array here: silently dropping the failed
-    // entries would shift every later result onto the wrong input index,
-    // and in a product where the watermark text names the intended
-    // recipient, a shifted result means a document goes out watermarked
-    // for the wrong person. Callers that want granular handling already
-    // have it via onComplete/onError, both of which receive the index.
-    if (errors.size > 0) {
-      const failures: BatchFailure[] = jobs
-        .filter(job => errors.has(job.watermarkId))
-        .map(job => ({
-          index: job.index,
-          watermarkId: job.watermarkId,
-          error: errors.get(job.watermarkId)!,
-        }));
-      throw new PartialFailureError(failures);
-    }
-
-    // Sort results by original index and return
-    return results
-      .sort((a, b) => a.index - b.index)
-      .map(r => r.result);
+    return results.map(r => r.result);
   }
 
   /**
@@ -169,6 +128,129 @@ export class Watermarks {
   }
 
   /**
+   * Run one input to its end: submit, poll, download, report.
+   * Rejects only with an InputFailure.
+   */
+  private async process(
+    input: WatermarkInput,
+    index: number,
+    callbacks: WatermarkOptions,
+    context: BatchContext
+  ): Promise<WatermarkResult> {
+    let watermarkId: string | undefined;
+
+    try {
+      const submittedId = await context.limit(() => this.submit(input, context.requestOptions));
+      watermarkId = submittedId;
+
+      callbacks.onStatusChange?.(submittedId, {
+        success: true,
+        watermarkId: submittedId,
+        status: 'queued',
+      }, index);
+
+      const result = await this.waitForResult(submittedId, index, callbacks, context);
+      await callbacks.onComplete?.(submittedId, result, index);
+      return result;
+    } catch (error) {
+      const failure = toError(error);
+      try {
+        if (watermarkId === undefined) {
+          callbacks.onSubmitError?.(failure, index);
+        } else {
+          callbacks.onError?.(watermarkId, failure, index);
+        }
+      } catch (callbackError) {
+        throw new InputFailure(toError(callbackError), watermarkId);
+      }
+      throw new InputFailure(failure, watermarkId);
+    }
+  }
+
+  /**
+   * Upload one input and return the ID of the job the API created for it.
+   */
+  private async submit(
+    input: WatermarkInput,
+    requestOptions?: RequestOptions
+  ): Promise<string> {
+    const formData = await this.buildFormData(input);
+
+    // One key per input, reused by every retry of its upload, so a retry
+    // after a lost response cannot create (and bill) a second job.
+    const response = await this.client.uploadFile(
+      '/api/watermarks',
+      formData,
+      { ...requestOptions, headers: { 'Idempotency-Key': randomUUID() } }
+    );
+
+    const data = await response.json() as { watermarkId?: unknown };
+    if (typeof data.watermarkId !== 'string' || data.watermarkId === '') {
+      throw new SaferLayerError('The API accepted the upload but returned no watermarkId');
+    }
+    return data.watermarkId;
+  }
+
+  /**
+   * Poll a job until it completes, then download it.
+   */
+  private async waitForResult(
+    watermarkId: string,
+    index: number,
+    callbacks: WatermarkOptions,
+    context: BatchContext
+  ): Promise<WatermarkResult> {
+    const { limit, timeout, requestOptions } = context;
+    const startTime = Date.now();
+
+    while (true) {
+      if (Date.now() - startTime > timeout) {
+        throw new TimeoutError(
+          `Timed out after ${timeout}ms waiting for watermark ${watermarkId}`,
+          timeout
+        );
+      }
+
+      await sleep(POLL_INTERVAL);
+
+      let status: WatermarkStatus;
+      try {
+        status = await limit(() => this.getStatus(watermarkId, requestOptions));
+      } catch (error) {
+        if (isTransient(error)) {
+          continue;
+        }
+        throw error;
+      }
+
+      callbacks.onStatusChange?.(watermarkId, status, index);
+
+      if (status.status === 'failed') {
+        if (!status.error) {
+          throw new SaferLayerError(
+            `Watermark ${watermarkId} failed but the API sent no error details`
+          );
+        }
+        throw new SaferLayerError(status.error.message, status.error.statusCode);
+      }
+
+      if (status.status !== 'completed') {
+        continue;
+      }
+
+      callbacks.onStatusChange?.(watermarkId, { ...status, status: 'downloading' }, index);
+      try {
+        return await limit(() => this.download(watermarkId, requestOptions));
+      } catch (error) {
+        if (isTransient(error)) {
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+
+  /**
    * Download a completed watermark.
    */
   private async download(
@@ -182,17 +264,18 @@ export class Watermarks {
     );
 
     const imageBuffer = Buffer.from(await response.arrayBuffer());
-    
+    const header = (name: string) => requireNumericHeader(response, name, watermarkId);
+
     const metadata: WatermarkMetadata = {
       originalSize: {
-        width: parseInt(response.headers.get('X-Original-Width') ?? '0', 10),
-        height: parseInt(response.headers.get('X-Original-Height') ?? '0', 10),
+        width: header('X-Original-Width'),
+        height: header('X-Original-Height'),
       },
       watermarkedSize: {
-        width: parseInt(response.headers.get('X-Watermarked-Width') ?? '0', 10),
-        height: parseInt(response.headers.get('X-Watermarked-Height') ?? '0', 10),
+        width: header('X-Watermarked-Width'),
+        height: header('X-Watermarked-Height'),
       },
-      processingTime: parseInt(response.headers.get('X-Processing-Time') ?? '0', 10),
+      processingTime: header('X-Processing-Time'),
     };
 
     return {
@@ -240,7 +323,7 @@ export class Watermarks {
    */
   private async buildFormData(input: WatermarkInput): Promise<FormData> {
     const formData = new FormData();
-    
+
     const { blob, filename } = await prepareImage(input.image);
     formData.append('image', blob, filename);
     formData.append('watermarkText', input.text);
@@ -251,4 +334,41 @@ export class Watermarks {
 
     return formData;
   }
+}
+
+/**
+ * Whether a polling or download error should be retried on the next poll:
+ * network failures that outlasted the request's own retries, a single
+ * request timing out, and 5xx responses. Anything else - a 4xx such as the
+ * 404 of an expired output or the 401 of a revoked key, a cancellation, a
+ * malformed response - fails the input rather than polling until timeout.
+ */
+function isTransient(error: unknown): boolean {
+  if (error instanceof MaxRetriesExceededError || error instanceof TimeoutError) {
+    return true;
+  }
+  return error instanceof SaferLayerError && error.status !== undefined && error.status >= 500;
+}
+
+/**
+ * Read a numeric metadata header the API always sends with a download.
+ * A missing or malformed one means the response cannot be trusted, so it
+ * fails the download instead of becoming 0.
+ */
+function requireNumericHeader(response: Response, name: string, watermarkId: string): number {
+  const value = response.headers.get(name);
+  if (value === null) {
+    throw new SaferLayerError(`The download of watermark ${watermarkId} is missing the ${name} header`);
+  }
+  const parsed = Number(value);
+  if (value.trim() === '' || !Number.isFinite(parsed) || parsed < 0) {
+    throw new SaferLayerError(
+      `The download of watermark ${watermarkId} has a malformed ${name} header: ${JSON.stringify(value)}`
+    );
+  }
+  return parsed;
+}
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
 }

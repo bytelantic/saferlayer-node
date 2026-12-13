@@ -69,7 +69,9 @@ export interface WatermarkOptions {
   onStatusChange?: (watermarkId: string, status: WatermarkStatus, index: number) => void;
   
   /**
-   * Callback fired when a job completes.
+   * Callback fired when a job completes and its output is downloaded.
+   * If it throws (or its promise rejects), the input counts as failed:
+   * `onError` fires with that error and the input is not in the results.
    * @param watermarkId - The watermark job ID
    * @param result - The completed watermark result
    * @param index - The index of the image in the input array
@@ -77,12 +79,23 @@ export interface WatermarkOptions {
   onComplete?: (watermarkId: string, result: WatermarkResult, index: number) => void | Promise<void>;
   
   /**
-   * Callback fired when a job fails.
+   * Callback fired when a job the API accepted fails: processing failed,
+   * it timed out, polling or the download hit a non-retryable error, or
+   * `onComplete` threw.
    * @param watermarkId - The watermark job ID
    * @param error - The error that occurred
    * @param index - The index of the image in the input array
    */
   onError?: (watermarkId: string, error: Error, index: number) => void;
+
+  /**
+   * Callback fired when the API rejects an input at submission (for example
+   * a 402, 413 or 400), so no watermark job exists for it. Inputs that were
+   * accepted and then failed are reported to `onError` instead.
+   * @param error - The error that occurred
+   * @param index - The index of the input in the input array
+   */
+  onSubmitError?: (error: Error, index: number) => void;
 }
 
 /**
