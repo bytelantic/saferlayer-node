@@ -4,7 +4,6 @@ import { MaxRetriesExceededError, SaferLayerError, AuthenticationError } from '.
 import {
   mockFetchResponse,
   mockFetchSequence,
-  mockFetchError,
   mockFetchErrorThenSuccess,
   restoreFetch,
 } from '../helpers/mock-fetch.js';

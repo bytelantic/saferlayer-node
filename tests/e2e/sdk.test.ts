@@ -147,7 +147,7 @@ describe('SDK E2E Tests', () => {
           { image: testImage, text: 'Callback Test 1' },
           { image: testImage, text: 'Callback Test 2' },
         ],
-        onComplete: (id, result, index) => {
+        onComplete: (id, _result, index) => {
           completions.push({ id, index });
         },
       });
@@ -163,7 +163,7 @@ describe('SDK E2E Tests', () => {
 
       await client.watermarks.create({
         watermarks: [{ image: testImage, text: 'Status Test' }],
-        onStatusChange: (id, status) => {
+        onStatusChange: (_id, status) => {
           statuses.push(status.status);
         },
       });

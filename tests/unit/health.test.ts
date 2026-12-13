@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import { SaferLayerClient } from '../../src/client.js';
 import { mockFetchResponse, restoreFetch } from '../helpers/mock-fetch.js';
 

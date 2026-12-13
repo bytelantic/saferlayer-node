@@ -39,7 +39,7 @@ export function createMockResponse(options: MockResponseOptions = {}): Response 
     body: null,
     bodyUsed: false,
     redirected: false,
-    type: 'basic' as ResponseType,
+    type: 'basic' as const,
     url: '',
     formData: vi.fn().mockResolvedValue(new FormData()),
     bytes: vi.fn().mockResolvedValue(new Uint8Array()),

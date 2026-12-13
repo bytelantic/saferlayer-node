@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { SaferLayerClient } from '../../src/client.js';
-import { ValidationError, TimeoutError, PartialFailureError } from '../../src/errors/index.js';
+import { ValidationError, PartialFailureError } from '../../src/errors/index.js';
 import { restoreFetch, createMockResponse } from '../helpers/mock-fetch.js';
 import { MINIMAL_PNG_BUFFER, ID_SPAIN_PATH, ID_USA_PATH } from '../helpers/test-image.js';
 

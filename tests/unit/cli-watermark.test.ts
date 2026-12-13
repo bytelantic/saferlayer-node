@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { watermarkCommand } from '../../src/cli/commands/watermark.js';
 
 // Mock dependencies
@@ -21,9 +21,9 @@ vi.mock('node:fs/promises', () => ({
 }));
 
 describe('CLI Watermark Command', () => {
-  let mockExit: ReturnType<typeof vi.spyOn>;
-  let mockConsoleError: ReturnType<typeof vi.spyOn>;
-  let mockConsoleLog: ReturnType<typeof vi.spyOn>;
+  let mockExit: MockInstance<typeof process.exit>;
+  let mockConsoleError: MockInstance<typeof console.error>;
+  let mockConsoleLog: MockInstance<typeof console.log>;
   const originalEnv = { ...process.env };
 
   beforeEach(() => {
