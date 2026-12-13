@@ -117,6 +117,44 @@ export class MaxRetriesExceededError extends SaferLayerError {
 }
 
 /**
+ * A single job's failure within a batch `watermarks.create()` call.
+ */
+export interface BatchFailure {
+  /** Index of the input in the original `watermarks` array passed to `create()` */
+  index: number;
+  /** The watermark job ID that failed */
+  watermarkId: string;
+  /** The underlying error reported for this job */
+  error: Error;
+}
+
+/**
+ * Error thrown when one or more jobs in a batch `watermarks.create()` call fail.
+ *
+ * `create()` never returns a partial result array: doing so would silently
+ * shift every subsequent result to the wrong input index. When any job
+ * fails, this error is thrown instead, carrying every failure (index,
+ * watermarkId, and underlying error) so callers can handle them
+ * programmatically. Successes and failures are also reported incrementally
+ * via the `onComplete` and `onError` callbacks, which still receive the
+ * original input index.
+ */
+export class PartialFailureError extends SaferLayerError {
+  /** Every failure that occurred in the batch, sorted by input index */
+  readonly failures: BatchFailure[];
+
+  constructor(failures: BatchFailure[]) {
+    const sorted = [...failures].sort((a, b) => a.index - b.index);
+    const summary = sorted
+      .map(f => `index ${f.index} (${f.watermarkId}): ${f.error.message}`)
+      .join('; ');
+    super(`${sorted.length} of the batch watermark job(s) failed - ${summary}`);
+    this.name = 'PartialFailureError';
+    this.failures = sorted;
+  }
+}
+
+/**
  * Parse an HTTP response and throw the appropriate error.
  */
 export async function parseErrorResponse(

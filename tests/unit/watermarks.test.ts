@@ -1,8 +1,9 @@
+import { basename } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { SaferLayerClient } from '../../src/client.js';
-import { ValidationError, TimeoutError } from '../../src/errors/index.js';
+import { ValidationError, TimeoutError, PartialFailureError } from '../../src/errors/index.js';
 import { restoreFetch, createMockResponse } from '../helpers/mock-fetch.js';
-import { MINIMAL_PNG_BUFFER } from '../helpers/test-image.js';
+import { MINIMAL_PNG_BUFFER, ID_SPAIN_PATH, ID_USA_PATH } from '../helpers/test-image.js';
 
 describe('Watermarks Resource', () => {
   afterEach(() => {
@@ -334,7 +335,7 @@ describe('Watermarks Resource', () => {
   });
 
   describe('Error Handling', () => {
-    it('continues processing other jobs when one fails', async () => {
+    it('still invokes onComplete/onError for each job when one of several fails', async () => {
       const client = new SaferLayerClient({ apiKey: 'key' });
       const onComplete = vi.fn();
       const onError = vi.fn();
@@ -371,22 +372,146 @@ describe('Watermarks Resource', () => {
 
       vi.stubGlobal('fetch', mockFetch);
 
-      const results = await client.watermarks.create({
+      await client.watermarks.create({
         watermarks: [
           { image: MINIMAL_PNG_BUFFER, text: 'will fail' },
           { image: MINIMAL_PNG_BUFFER, text: 'will succeed' },
         ],
         onComplete,
         onError,
-      });
+      }).catch(() => {});
 
+      // The per-item callbacks still fire even though the overall call throws -
+      // callers that want granular handling have it via onComplete/onError.
       expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith('wm_fail', expect.any(Error), 0);
       expect(onComplete).toHaveBeenCalledTimes(1);
-      expect(results).toHaveLength(1);
-      expect(results[0].watermarkId).toBe('wm_success');
+      expect(onComplete).toHaveBeenCalledWith(
+        'wm_success',
+        expect.objectContaining({ watermarkId: 'wm_success' }),
+        1
+      );
     });
 
-    it('throws when ALL jobs fail', async () => {
+    it('throws PartialFailureError and never returns a truncated array when some (but not all) jobs fail', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+
+      // Mock: job1 fails, job2 succeeds
+      const mockFetch = vi.fn()
+        .mockResolvedValueOnce(createMockResponse({
+          body: { watermarkId: 'wm_fail', status: 'queued' },
+        }))
+        .mockResolvedValueOnce(createMockResponse({
+          body: { watermarkId: 'wm_success', status: 'queued' },
+        }))
+        .mockResolvedValueOnce(createMockResponse({
+          body: {
+            success: false,
+            watermarkId: 'wm_fail',
+            status: 'failed',
+            error: { message: 'Processing failed' },
+          },
+        }))
+        .mockResolvedValueOnce(createMockResponse({
+          body: { success: true, watermarkId: 'wm_success', status: 'completed' },
+        }))
+        .mockResolvedValueOnce(createMockResponse({
+          headers: {
+            'X-Original-Width': '100',
+            'X-Original-Height': '100',
+            'X-Watermarked-Width': '100',
+            'X-Watermarked-Height': '100',
+            'X-Processing-Time': '500',
+          },
+          body: MINIMAL_PNG_BUFFER,
+        }));
+
+      vi.stubGlobal('fetch', mockFetch);
+
+      try {
+        await client.watermarks.create({
+          watermarks: [
+            { image: MINIMAL_PNG_BUFFER, text: 'will fail' },
+            { image: MINIMAL_PNG_BUFFER, text: 'will succeed' },
+          ],
+        });
+        expect.fail('Should have thrown PartialFailureError');
+      } catch (e) {
+        expect(e).toBeInstanceOf(PartialFailureError);
+        const error = e as PartialFailureError;
+        expect(error.failures).toHaveLength(1);
+        expect(error.failures[0]).toMatchObject({
+          index: 0,
+          watermarkId: 'wm_fail',
+        });
+        expect(error.failures[0].error).toBeInstanceOf(Error);
+        expect(error.failures[0].error.message).toBe('Processing failed');
+      }
+    });
+
+    it('names every failing input index and watermarkId in a batch with multiple failures interleaved with successes', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+
+      // 4 inputs: index 0 succeeds, index 1 fails, index 2 succeeds, index 3 fails
+      const mockFetch = vi.fn()
+        .mockResolvedValueOnce(createMockResponse({ body: { watermarkId: 'wm_0', status: 'queued' } }))
+        .mockResolvedValueOnce(createMockResponse({ body: { watermarkId: 'wm_1', status: 'queued' } }))
+        .mockResolvedValueOnce(createMockResponse({ body: { watermarkId: 'wm_2', status: 'queued' } }))
+        .mockResolvedValueOnce(createMockResponse({ body: { watermarkId: 'wm_3', status: 'queued' } }))
+        .mockImplementation((url: string) => {
+          const idMatch = /watermarks\/(wm_\d)/.exec(url);
+          const id = idMatch?.[1];
+          if (url.includes('/download')) {
+            return Promise.resolve(createMockResponse({
+              headers: {
+                'X-Original-Width': '100',
+                'X-Original-Height': '100',
+                'X-Watermarked-Width': '100',
+                'X-Watermarked-Height': '100',
+                'X-Processing-Time': '500',
+              },
+              body: MINIMAL_PNG_BUFFER,
+            }));
+          }
+          if (id === 'wm_1' || id === 'wm_3') {
+            return Promise.resolve(createMockResponse({
+              body: {
+                success: false,
+                watermarkId: id,
+                status: 'failed',
+                error: { message: `${id} processing failed` },
+              },
+            }));
+          }
+          return Promise.resolve(createMockResponse({
+            body: { success: true, watermarkId: id, status: 'completed' },
+          }));
+        });
+
+      vi.stubGlobal('fetch', mockFetch);
+
+      try {
+        await client.watermarks.create({
+          watermarks: [
+            { image: MINIMAL_PNG_BUFFER, text: 'ok-0' },
+            { image: MINIMAL_PNG_BUFFER, text: 'fail-1' },
+            { image: MINIMAL_PNG_BUFFER, text: 'ok-2' },
+            { image: MINIMAL_PNG_BUFFER, text: 'fail-3' },
+          ],
+        });
+        expect.fail('Should have thrown PartialFailureError');
+      } catch (e) {
+        expect(e).toBeInstanceOf(PartialFailureError);
+        const error = e as PartialFailureError;
+        expect(error.failures).toHaveLength(2);
+        // Sorted by input index, and each failure names the right input.
+        expect(error.failures.map(f => f.index)).toEqual([1, 3]);
+        expect(error.failures.map(f => f.watermarkId)).toEqual(['wm_1', 'wm_3']);
+        expect(error.failures.every(f => f.error instanceof Error)).toBe(true);
+      }
+    });
+
+    it('throws PartialFailureError naming both failures when ALL jobs fail', async () => {
       const client = new SaferLayerClient({ apiKey: 'key' });
 
       const mockFetch = vi.fn()
@@ -415,14 +540,87 @@ describe('Watermarks Resource', () => {
 
       vi.stubGlobal('fetch', mockFetch);
 
-      await expect(
-        client.watermarks.create({
+      try {
+        await client.watermarks.create({
           watermarks: [
             { image: MINIMAL_PNG_BUFFER, text: 'fail1' },
             { image: MINIMAL_PNG_BUFFER, text: 'fail2' },
           ],
-        })
-      ).rejects.toThrow();
+        });
+        expect.fail('Should have thrown PartialFailureError');
+      } catch (e) {
+        expect(e).toBeInstanceOf(PartialFailureError);
+        const error = e as PartialFailureError;
+        expect(error.failures).toHaveLength(2);
+        expect(error.failures.map(f => f.index)).toEqual([0, 1]);
+        expect(error.failures.map(f => f.watermarkId)).toEqual(['wm_1', 'wm_2']);
+      }
+    });
+  });
+
+  describe('Alignment Guarantee', () => {
+    it('returns a full, index-aligned array when every job succeeds, even if jobs complete out of order', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+
+      // Queue 3 jobs, but have the polling responses resolve index 2 as
+      // "completed" before index 0 and index 1 - the returned array must
+      // still be sorted back into input order, not completion order.
+      const completionOrder = ['wm_2', 'wm_0', 'wm_1'];
+      const alreadyCompleted = new Set<string>();
+
+      const mockFetch = vi.fn()
+        .mockResolvedValueOnce(createMockResponse({ body: { watermarkId: 'wm_0', status: 'queued' } }))
+        .mockResolvedValueOnce(createMockResponse({ body: { watermarkId: 'wm_1', status: 'queued' } }))
+        .mockResolvedValueOnce(createMockResponse({ body: { watermarkId: 'wm_2', status: 'queued' } }))
+        .mockImplementation((url: string) => {
+          const idMatch = /watermarks\/(wm_\d)/.exec(url);
+          const id = idMatch?.[1] as string;
+
+          if (url.includes('/download')) {
+            return Promise.resolve(createMockResponse({
+              headers: {
+                'X-Original-Width': '100',
+                'X-Original-Height': '100',
+                'X-Watermarked-Width': '100',
+                'X-Watermarked-Height': '100',
+                'X-Processing-Time': '500',
+              },
+              body: MINIMAL_PNG_BUFFER,
+            }));
+          }
+
+          // Only report "completed" once we've reached this id's turn in
+          // completionOrder, so jobs finish in a different order than they
+          // were queued.
+          const turnIndex = completionOrder.indexOf(id);
+          const idsAheadStillPending = completionOrder
+            .slice(0, turnIndex)
+            .some(aheadId => !alreadyCompleted.has(aheadId));
+
+          if (!idsAheadStillPending) {
+            alreadyCompleted.add(id);
+            return Promise.resolve(createMockResponse({
+              body: { success: true, watermarkId: id, status: 'completed' },
+            }));
+          }
+
+          return Promise.resolve(createMockResponse({
+            body: { success: true, watermarkId: id, status: 'processing' },
+          }));
+        });
+
+      vi.stubGlobal('fetch', mockFetch);
+
+      const results = await client.watermarks.create({
+        watermarks: [
+          { image: MINIMAL_PNG_BUFFER, text: 'first' },
+          { image: MINIMAL_PNG_BUFFER, text: 'second' },
+          { image: MINIMAL_PNG_BUFFER, text: 'third' },
+        ],
+      });
+
+      expect(results).toHaveLength(3);
+      expect(results.map(r => r.watermarkId)).toEqual(['wm_0', 'wm_1', 'wm_2']);
     });
   });
 
@@ -462,6 +660,123 @@ describe('Watermarks Resource', () => {
         watermarkedSize: { width: 1200, height: 900 },
         processingTime: 1234,
       });
+    });
+  });
+
+  describe('Multipart Upload', () => {
+    it('names the upload part by the real file basename and sniffs its MIME type from a file path', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+
+      const mockFetch = vi.fn()
+        .mockResolvedValueOnce(createMockResponse({
+          body: { watermarkId: 'wm_1', status: 'queued' },
+        }))
+        .mockResolvedValueOnce(createMockResponse({
+          body: { success: true, watermarkId: 'wm_1', status: 'completed' },
+        }))
+        .mockResolvedValue(createMockResponse({
+          headers: {
+            'X-Original-Width': '100',
+            'X-Original-Height': '100',
+            'X-Watermarked-Width': '100',
+            'X-Watermarked-Height': '100',
+            'X-Processing-Time': '500',
+          },
+          body: MINIMAL_PNG_BUFFER,
+        }));
+
+      vi.stubGlobal('fetch', mockFetch);
+
+      await client.watermarks.create({
+        watermarks: [{ image: ID_SPAIN_PATH, text: 'test' }],
+      });
+
+      const uploadCall = mockFetch.mock.calls[0];
+      const formData = uploadCall[1].body as FormData;
+      const imagePart = formData.get('image') as File;
+
+      expect(imagePart.name).toBe(basename(ID_SPAIN_PATH));
+      expect(imagePart.name).toBe('id-spain.png');
+      expect(imagePart.type).toBe('image/png');
+    });
+
+    it('sniffs the MIME type of a Buffer input from its magic bytes', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+      const jpegBuffer = Buffer.concat([
+        Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+        Buffer.from('fake jpeg payload'),
+      ]);
+
+      const mockFetch = vi.fn()
+        .mockResolvedValueOnce(createMockResponse({
+          body: { watermarkId: 'wm_1', status: 'queued' },
+        }))
+        .mockResolvedValueOnce(createMockResponse({
+          body: { success: true, watermarkId: 'wm_1', status: 'completed' },
+        }))
+        .mockResolvedValue(createMockResponse({
+          headers: {
+            'X-Original-Width': '100',
+            'X-Original-Height': '100',
+            'X-Watermarked-Width': '100',
+            'X-Watermarked-Height': '100',
+            'X-Processing-Time': '500',
+          },
+          body: MINIMAL_PNG_BUFFER,
+        }));
+
+      vi.stubGlobal('fetch', mockFetch);
+
+      await client.watermarks.create({
+        watermarks: [{ image: jpegBuffer, text: 'test' }],
+      });
+
+      const uploadCall = mockFetch.mock.calls[0];
+      const formData = uploadCall[1].body as FormData;
+      const imagePart = formData.get('image') as File;
+
+      expect(imagePart.type).toBe('image/jpeg');
+    });
+
+    it('derives the basename independently for each file in a batch', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+
+      const mockFetch = vi.fn()
+        .mockResolvedValueOnce(createMockResponse({ body: { watermarkId: 'wm_0', status: 'queued' } }))
+        .mockResolvedValueOnce(createMockResponse({ body: { watermarkId: 'wm_1', status: 'queued' } }))
+        .mockResolvedValue(createMockResponse({
+          body: { success: true, watermarkId: 'wm_0', status: 'completed' },
+          headers: {
+            'X-Original-Width': '100',
+            'X-Original-Height': '100',
+            'X-Watermarked-Width': '100',
+            'X-Watermarked-Height': '100',
+            'X-Processing-Time': '500',
+          },
+        }));
+
+      vi.stubGlobal('fetch', mockFetch);
+
+      await client.watermarks.create({
+        watermarks: [
+          { image: ID_SPAIN_PATH, text: 'first' },
+          { image: ID_USA_PATH, text: 'second' },
+        ],
+      });
+
+      // The two queue-up requests race concurrently (MAX_CONCURRENCY), so
+      // don't assume which one lands first - just check that each file's
+      // real basename shows up exactly once across the two uploads.
+      const uploadCalls = mockFetch.mock.calls.filter(
+        call => call[1]?.body instanceof FormData
+      );
+      expect(uploadCalls).toHaveLength(2);
+
+      const uploadedNames = uploadCalls
+        .map(call => ((call[1].body as FormData).get('image') as File).name)
+        .sort();
+
+      expect(uploadedNames).toEqual(['id-spain.png', 'id-usa.png']);
     });
   });
 });

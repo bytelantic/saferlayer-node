@@ -40,7 +40,7 @@ async function getUniqueFilename(outputDir: string, baseName: string, ext: strin
  * Render all file statuses as multi-line output
  */
 function renderStatus(statuses: FileStatus[], total: number): string {
-  const lines = statuses.map((s, i) => {
+  const lines = statuses.map((s) => {
     const fileName = basename(s.file);
     const idPart = s.watermarkId ? pc.dim(` (${s.watermarkId})`) : '';
     
@@ -127,7 +127,7 @@ export const watermarkCommand = new Command('watermark')
           fileStatuses[index].status = status.status;
           logUpdate(renderStatus(fileStatuses, files.length));
         },
-        onComplete: async (id, result, index) => {
+        onComplete: async (_id, result, index) => {
           const originalFile = fileStatuses[index].file;
           const baseName = basename(originalFile, extname(originalFile));
           
@@ -143,7 +143,7 @@ export const watermarkCommand = new Command('watermark')
           fileStatuses[index].outputPath = outputPath;
           logUpdate(renderStatus(fileStatuses, files.length));
         },
-        onError: (id, error, index) => {
+        onError: (_id, error, index) => {
           fileStatuses[index].status = 'failed';
           fileStatuses[index].error = error.message;
           logUpdate(renderStatus(fileStatuses, files.length));

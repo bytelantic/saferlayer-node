@@ -33,7 +33,10 @@ export {
   NotReadyError,
   TimeoutError,
   MaxRetriesExceededError,
+  PartialFailureError,
 } from './errors/index.js';
+
+export type { BatchFailure } from './errors/index.js';
 
 // Resources (for advanced usage)
 export { Watermarks } from './resources/watermarks.js';

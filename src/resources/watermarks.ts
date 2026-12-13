@@ -7,7 +7,8 @@ import type {
   RequestOptions,
 } from '../types/index.js';
 import { VALID_FILTER_NAMES } from '../types/index.js';
-import { ValidationError, TimeoutError, SaferLayerError } from '../errors/index.js';
+import { ValidationError, TimeoutError, SaferLayerError, PartialFailureError } from '../errors/index.js';
+import type { BatchFailure } from '../errors/index.js';
 import type { SaferLayerClient } from '../client.js';
 import { prepareImage } from '../client.js';
 import { sleep } from '../utils.js';
@@ -126,10 +127,22 @@ export class Watermarks {
       await Promise.all(pollPromises);
     }
 
-    // If all jobs failed, throw
-    if (results.length === 0 && errors.size > 0) {
-      const firstError = errors.values().next().value;
-      throw firstError;
+    // If any job failed, throw an aggregated error naming every failure.
+    // We never return a partial array here: silently dropping the failed
+    // entries would shift every later result onto the wrong input index,
+    // and in a product where the watermark text names the intended
+    // recipient, a shifted result means a document goes out watermarked
+    // for the wrong person. Callers that want granular handling already
+    // have it via onComplete/onError, both of which receive the index.
+    if (errors.size > 0) {
+      const failures: BatchFailure[] = jobs
+        .filter(job => errors.has(job.watermarkId))
+        .map(job => ({
+          index: job.index,
+          watermarkId: job.watermarkId,
+          error: errors.get(job.watermarkId)!,
+        }));
+      throw new PartialFailureError(failures);
     }
 
     // Sort results by original index and return
@@ -225,8 +238,8 @@ export class Watermarks {
   private async buildFormData(input: WatermarkInput): Promise<FormData> {
     const formData = new FormData();
     
-    const imageBlob = await prepareImage(input.image);
-    formData.append('image', imageBlob, 'image');
+    const { blob, filename } = await prepareImage(input.image);
+    formData.append('image', blob, filename);
     formData.append('watermarkText', input.text);
 
     if (input.skipFilters && input.skipFilters.length > 0) {

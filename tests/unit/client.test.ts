@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { SaferLayerClient, prepareImage } from '../../src/client.js';
+import { SaferLayerClient, prepareImage, sniffImageMimeType } from '../../src/client.js';
 import { MaxRetriesExceededError, SaferLayerError, AuthenticationError } from '../../src/errors/index.js';
 import {
   mockFetchResponse,
@@ -402,31 +402,94 @@ describe('SaferLayerClient', () => {
   });
 });
 
+describe('sniffImageMimeType', () => {
+  it('recognizes a JPEG signature (ff d8 ff)', () => {
+    const buffer = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    expect(sniffImageMimeType(buffer)).toBe('image/jpeg');
+  });
+
+  it('recognizes a PNG signature (89 50 4e 47 0d 0a 1a 0a)', () => {
+    const buffer = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    expect(sniffImageMimeType(buffer)).toBe('image/png');
+  });
+
+  it('recognizes a GIF signature ("GIF8")', () => {
+    const buffer = Buffer.from('GIF89a', 'ascii');
+    expect(sniffImageMimeType(buffer)).toBe('image/gif');
+  });
+
+  it('recognizes a WEBP signature ("RIFF"..."WEBP")', () => {
+    const buffer = Buffer.concat([
+      Buffer.from('RIFF', 'ascii'),
+      Buffer.from([0x00, 0x00, 0x00, 0x00]), // chunk size, irrelevant to sniffing
+      Buffer.from('WEBP', 'ascii'),
+    ]);
+    expect(sniffImageMimeType(buffer)).toBe('image/webp');
+  });
+
+  it('returns undefined for bytes matching no known signature', () => {
+    const buffer = Buffer.from('not an image at all');
+    expect(sniffImageMimeType(buffer)).toBeUndefined();
+  });
+
+  it('returns undefined for a buffer too short to match any signature', () => {
+    const buffer = Buffer.from([0xff]);
+    expect(sniffImageMimeType(buffer)).toBeUndefined();
+  });
+});
+
 describe('prepareImage', () => {
-  it('converts Buffer to Blob', async () => {
-    const buffer = Buffer.from('raw image bytes');
-    const blob = await prepareImage(buffer);
+  it('converts a Buffer to a Blob and sniffs its MIME type from magic bytes', async () => {
+    const buffer = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const { blob, filename } = await prepareImage(buffer);
 
     expect(blob).toBeInstanceOf(Blob);
+    expect(blob.type).toBe('image/png');
+    // No path is available for a Buffer input, so the filename stays generic.
+    expect(filename).toBe('image');
+  });
+
+  it('still uploads a Buffer whose bytes match no known signature (no client-side rejection)', async () => {
+    const buffer = Buffer.from('raw image bytes');
+    const { blob, filename } = await prepareImage(buffer);
+
+    expect(blob).toBeInstanceOf(Blob);
+    expect(blob.type).toBe('');
     expect(await blob.text()).toBe('raw image bytes');
+    expect(filename).toBe('image');
   });
 
-  it('returns Blob unchanged', async () => {
-    const original = new Blob(['blob data']);
-    const result = await prepareImage(original);
+  it('passes a caller-supplied Blob through unchanged, preserving its type', async () => {
+    const original = new Blob(['blob data'], { type: 'image/custom' });
+    const { blob, filename } = await prepareImage(original);
 
-    expect(result).toBe(original);
+    expect(blob).toBe(original);
+    expect(blob.type).toBe('image/custom');
+    expect(filename).toBe('image');
   });
 
-  it('reads file from path and returns Blob', async () => {
-    // Mock fs.readFile
+  it('preserves a caller-supplied File-like object\'s own name instead of overwriting it', async () => {
+    const fileLike = Object.assign(
+      new Blob(['blob data'], { type: 'image/png' }),
+      { name: 'passport-scan.png' }
+    );
+    const { blob, filename } = await prepareImage(fileLike as unknown as Blob);
+
+    expect(blob).toBe(fileLike);
+    expect(filename).toBe('passport-scan.png');
+  });
+
+  it('reads a file from a path, derives the basename, and sniffs its MIME type', async () => {
+    // Mock fs.readFile to return JPEG magic bytes
     vi.mock('node:fs/promises', () => ({
-      readFile: vi.fn().mockResolvedValue(Buffer.from('file content')),
+      readFile: vi.fn().mockResolvedValue(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])),
     }));
 
     const { prepareImage: prepareImageWithMock } = await import('../../src/client.js');
-    const blob = await prepareImageWithMock('/path/to/image.png');
+    const { blob, filename } = await prepareImageWithMock('/path/to/id-front.jpg');
 
     expect(blob).toBeInstanceOf(Blob);
+    expect(blob.type).toBe('image/jpeg');
+    expect(filename).toBe('id-front.jpg');
   });
 });
