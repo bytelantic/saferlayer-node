@@ -14,6 +14,11 @@ vi.mock('log-update', () => ({
   default: Object.assign(vi.fn(), { done: vi.fn() }),
 }));
 
+// The files named on the command line do not exist; treat them all as images.
+vi.mock('../../src/files.js', () => ({
+  detectFileType: vi.fn().mockResolvedValue('image'),
+}));
+
 vi.mock('node:fs/promises', () => ({
   writeFile: vi.fn().mockResolvedValue(undefined),
   mkdir: vi.fn().mockResolvedValue(undefined),
@@ -90,7 +95,7 @@ describe('CLI Watermark Command', () => {
       const { SaferLayerClient } = await import('../../src/client.js');
 
       const mockCreate = vi.fn().mockResolvedValue([
-        { watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
       ]);
       (SaferLayerClient as any).mockImplementation(() => ({
         watermarks: { create: mockCreate },
@@ -115,7 +120,7 @@ describe('CLI Watermark Command', () => {
       const { watermarkCommand: cmd } = await import('../../src/cli/commands/watermark.js');
 
       const mockCreate = vi.fn().mockResolvedValue([
-        { watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
       ]);
       (SaferLayerClient as any).mockImplementation(() => ({
         watermarks: { create: mockCreate },
@@ -138,7 +143,7 @@ describe('CLI Watermark Command', () => {
       const { SaferLayerClient } = await import('../../src/client.js');
 
       const mockCreate = vi.fn().mockResolvedValue([
-        { watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
       ]);
       (SaferLayerClient as any).mockImplementation(() => ({
         watermarks: { create: mockCreate },
@@ -163,7 +168,7 @@ describe('CLI Watermark Command', () => {
       const { SaferLayerClient } = await import('../../src/client.js');
 
       const mockCreate = vi.fn().mockResolvedValue([
-        { watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
       ]);
       (SaferLayerClient as any).mockImplementation(() => ({
         watermarks: { create: mockCreate },
@@ -188,8 +193,8 @@ describe('CLI Watermark Command', () => {
       const { SaferLayerClient } = await import('../../src/client.js');
 
       const mockCreate = vi.fn().mockResolvedValue([
-        { watermarkId: 'wm_1', image: Buffer.from('img1'), metadata: {} },
-        { watermarkId: 'wm_2', image: Buffer.from('img2'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_1', image: Buffer.from('img1'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_2', image: Buffer.from('img2'), metadata: {} },
       ]);
       (SaferLayerClient as any).mockImplementation(() => ({
         watermarks: { create: mockCreate },

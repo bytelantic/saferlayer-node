@@ -4,36 +4,84 @@ import { resolve, basename, extname, join } from 'node:path';
 import logUpdate from 'log-update';
 import pc from 'picocolors';
 import { SaferLayerClient } from '../../client.js';
-import type { FilterName, WatermarkInput, WatermarkJobStatus } from '../../types/index.js';
-import { getApiKey, formatDuration, formatBytes } from '../utils.js';
+import { detectFileType } from '../../files.js';
+import { PartialFailureError } from '../../errors/index.js';
+import type { BatchFailure } from '../../errors/index.js';
+import type {
+  FilterName,
+  PdfWatermarkInput,
+  PdfWatermarkResult,
+  WatermarkFileType,
+  WatermarkInput,
+  WatermarkJobStatus,
+  WatermarkPageProgress,
+  WatermarkResult,
+} from '../../types/index.js';
+import {
+  getApiKey,
+  formatDuration,
+  formatBytes,
+  formatWatermarkUsage,
+  describeFailure,
+} from '../utils.js';
 
 interface FileStatus {
   file: string;
   status: WatermarkJobStatus | 'pending';
   watermarkId?: string;
+  pages?: WatermarkPageProgress;
   error?: string;
   outputPath?: string;
 }
 
+/** Extension of the watermarked output: the API returns PNGs for images. */
+const OUTPUT_EXTENSIONS: Record<WatermarkFileType, string> = {
+  image: '.png',
+  pdf: '.pdf',
+};
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Generate a unique filename by appending _1, _2, etc. if file exists
+ * Pick the output path for a file: `{name}_watermarked{ext}`, or, when an
+ * earlier file of this run already took that name, the first
+ * `{name}_watermarked_N{ext}` that is free on disk. Paths are claimed
+ * before awaiting the disk check, so files finishing at the same moment
+ * never pick the same name.
  */
-async function getUniqueFilename(outputDir: string, baseName: string, ext: string): Promise<string> {
-  const baseFilename = `${baseName}_watermarked${ext}`;
-  let outputPath = join(outputDir, baseFilename);
-  
-  let counter = 1;
-  while (true) {
-    try {
-      await access(outputPath);
-      // File exists, try next number
-      outputPath = join(outputDir, `${baseName}_watermarked_${counter}${ext}`);
-      counter++;
-    } catch {
-      // File doesn't exist, we can use this name
-      return outputPath;
+async function claimOutputPath(
+  outputDir: string,
+  baseName: string,
+  ext: string,
+  claimed: Set<string>
+): Promise<string> {
+  const preferred = join(outputDir, `${baseName}_watermarked${ext}`);
+  if (!claimed.has(preferred)) {
+    claimed.add(preferred);
+    return preferred;
+  }
+
+  for (let counter = 1; ; counter++) {
+    const candidate = join(outputDir, `${baseName}_watermarked_${counter}${ext}`);
+    if (claimed.has(candidate)) {
+      continue;
+    }
+    claimed.add(candidate);
+    if (!(await exists(candidate))) {
+      return candidate;
     }
   }
+}
+
+function pagesPart(pages: WatermarkPageProgress | undefined): string {
+  return pages ? ` ${pages.completed}/${pages.total} pages` : '';
 }
 
 /**
@@ -43,40 +91,42 @@ function renderStatus(statuses: FileStatus[], total: number): string {
   const lines = statuses.map((s) => {
     const fileName = basename(s.file);
     const idPart = s.watermarkId ? pc.dim(` (${s.watermarkId})`) : '';
-    
+
     switch (s.status) {
       case 'pending':
         return `  ${pc.dim('○')} ${fileName}${idPart} ${pc.dim('pending')}`;
       case 'queued':
         return `  ${pc.blue('○')} ${fileName}${idPart} ${pc.blue('queued')}`;
       case 'processing':
-        return `  ${pc.yellow('◐')} ${fileName}${idPart} ${pc.yellow('processing')}`;
+        return `  ${pc.yellow('◐')} ${fileName}${idPart} ${pc.yellow(`processing${pagesPart(s.pages)}`)}`;
       case 'downloading':
         return `  ${pc.cyan('◐')} ${fileName}${idPart} ${pc.cyan('downloading')}`;
       case 'completed':
         return `  ${pc.green('✓')} ${fileName}${idPart} ${pc.green('done')} ${pc.dim('→')} ${s.outputPath}`;
       case 'failed':
         return `  ${pc.red('✗')} ${fileName}${idPart} ${pc.red(s.error ?? 'failed')}`;
-      default:
-        return `  ${pc.dim('○')} ${fileName}${idPart} ${pc.dim(s.status)}`;
     }
   });
-  
+
   const completed = statuses.filter(s => s.status === 'completed').length;
   const failed = statuses.filter(s => s.status === 'failed').length;
-  const header = pc.dim(`Processing ${completed + failed}/${total} image(s)...\n`);
-  
+  const header = pc.dim(`Processing ${completed + failed}/${total} file(s)...\n`);
+
   return header + lines.join('\n');
 }
 
+function outputBytes(result: WatermarkResult | PdfWatermarkResult): Buffer {
+  return result.fileType === 'pdf' ? result.pdf : result.image;
+}
+
 export const watermarkCommand = new Command('watermark')
-  .description('Apply watermark to one or more images')
+  .description('Watermark one or more files (images or PDFs)')
   .requiredOption('-t, --text <text>', 'Watermark text')
   .option('-o, --output <directory>', 'Output directory (default: current directory)')
   .option('--skip-filters <filters>', 'Comma-separated filters to skip (isoline, bulge)')
   .option('--api-key <key>', 'API key (or set SAFERLAYER_API_KEY env var)')
   .option('--api-url <url>', 'API URL (or set SAFERLAYER_API_URL env var)')
-  .argument('<files...>', 'Image files to watermark')
+  .argument('<files...>', 'Image or PDF files (PDFs are detected by content)')
   .action(async (files: string[], options) => {
     try {
       const apiKey = getApiKey(options.apiKey);
@@ -99,84 +149,127 @@ export const watermarkCommand = new Command('watermark')
         ? options.skipFilters.split(',').map((f: string) => f.trim()) as FilterName[]
         : undefined;
 
+      // PDFs are told apart by content, so a scan named .jpg or a file
+      // without an extension still goes to the right endpoint.
+      const paths = files.map(file => resolve(file));
+      const fileTypes = await Promise.all(paths.map(path => detectFileType(path)));
+
       // Initialize status for each file
-      const fileStatuses: FileStatus[] = files.map(file => ({
-        file: resolve(file),
+      const fileStatuses: FileStatus[] = paths.map(file => ({
+        file,
         status: 'pending',
       }));
 
       // Build inputs
-      const inputs: WatermarkInput[] = files.map(file => ({
-        image: resolve(file),
-        text: options.text,
-        skipFilters,
-      }));
+      const inputs: Array<WatermarkInput | PdfWatermarkInput> = paths.map((file, index) =>
+        fileTypes[index] === 'pdf'
+          ? { pdf: file, text: options.text, skipFilters }
+          : { image: file, text: options.text, skipFilters }
+      );
+
+      const render = () => logUpdate(renderStatus(fileStatuses, files.length));
+      const markFailed = (index: number, error: Error) => {
+        fileStatuses[index].status = 'failed';
+        fileStatuses[index].error = describeFailure(error);
+        render();
+      };
 
       // Track claimed output filenames to avoid collisions
       const claimedPaths = new Set<string>();
-      
+
       const startTime = Date.now();
 
       // Initial render
-      logUpdate(renderStatus(fileStatuses, files.length));
+      render();
 
-      const results = await client.watermarks.create({
-        watermarks: inputs,
-        onStatusChange: (id, status, index) => {
-          fileStatuses[index].watermarkId = id;
-          fileStatuses[index].status = status.status;
-          logUpdate(renderStatus(fileStatuses, files.length));
-        },
-        onComplete: async (_id, result, index) => {
-          const originalFile = fileStatuses[index].file;
-          const baseName = basename(originalFile, extname(originalFile));
-          
-          // Get unique filename
-          let outputPath = join(outputDir, `${baseName}_watermarked.png`);
-          if (claimedPaths.has(outputPath)) {
-            outputPath = await getUniqueFilename(outputDir, baseName, '.png');
-          }
-          claimedPaths.add(outputPath);
-          
-          await writeFile(outputPath, result.image);
-          fileStatuses[index].status = 'completed';
-          fileStatuses[index].outputPath = outputPath;
-          logUpdate(renderStatus(fileStatuses, files.length));
-        },
-        onError: (_id, error, index) => {
-          fileStatuses[index].status = 'failed';
-          fileStatuses[index].error = error.message;
-          logUpdate(renderStatus(fileStatuses, files.length));
-        },
-      });
+      let results: Array<WatermarkResult | PdfWatermarkResult>;
+      let failures: BatchFailure[] = [];
+      try {
+        results = await client.watermarks.create({
+          watermarks: inputs,
+          onStatusChange: (id, status, index) => {
+            const entry = fileStatuses[index];
+            entry.watermarkId = id;
+            if (status.pages) {
+              entry.pages = status.pages;
+            }
+            // 'completed' is followed at once by 'downloading'; a line
+            // turns 'done' only once its output is written (onComplete).
+            if (status.status !== 'completed') {
+              entry.status = status.status;
+            }
+            render();
+          },
+          onComplete: async (_id, result, index) => {
+            const originalFile = fileStatuses[index].file;
+            const baseName = basename(originalFile, extname(originalFile));
+            const outputPath = await claimOutputPath(
+              outputDir,
+              baseName,
+              OUTPUT_EXTENSIONS[result.fileType],
+              claimedPaths
+            );
+
+            await writeFile(outputPath, outputBytes(result));
+            fileStatuses[index].status = 'completed';
+            fileStatuses[index].outputPath = outputPath;
+            render();
+          },
+          onError: (_id, error, index) => markFailed(index, error),
+          onSubmitError: (error, index) => markFailed(index, error),
+        });
+      } catch (error) {
+        if (!(error instanceof PartialFailureError)) {
+          throw error;
+        }
+        // Every file that succeeded was already written by onComplete.
+        results = error.results.map(r => r.result);
+        failures = error.failures;
+        for (const failure of failures) {
+          fileStatuses[failure.index].status = 'failed';
+          fileStatuses[failure.index].error = describeFailure(failure.error);
+        }
+      }
 
       const totalTime = Date.now() - startTime;
-      const completed = fileStatuses.filter(s => s.status === 'completed').length;
-      const failed = fileStatuses.filter(s => s.status === 'failed').length;
 
       // Final render and persist
-      logUpdate(renderStatus(fileStatuses, files.length));
+      render();
       logUpdate.done();
 
       console.log();
-      console.log(pc.green(`✓ Completed ${completed} image(s)`));
-      console.log();
-      console.log(pc.dim('  Successful:'), pc.green(completed.toString()));
-      if (failed > 0) {
-        console.log(pc.dim('  Failed:'), pc.red(failed.toString()));
+      if (failures.length === 0) {
+        console.log(pc.green(`✓ Completed ${results.length} file(s)`));
+      } else {
+        console.log(pc.red(`✗ ${failures.length} of ${files.length} file(s) failed`));
       }
+      console.log();
+      console.log(pc.dim('  Successful:'), pc.green(results.length.toString()));
+      if (failures.length > 0) {
+        console.log(pc.dim('  Failed:'), pc.red(failures.length.toString()));
+      }
+      console.log(pc.dim('  Watermarks used:'), formatWatermarkUsage(results));
       console.log(pc.dim('  Total time:'), formatDuration(totalTime));
-      
-      const totalBytes = results.reduce((sum, r) => sum + r.image.length, 0);
+
+      const totalBytes = results.reduce((sum, r) => sum + outputBytes(r).length, 0);
       console.log(pc.dim('  Total size:'), formatBytes(totalBytes));
+
+      if (failures.length > 0) {
+        console.error();
+        for (const failure of failures) {
+          const fileName = basename(fileStatuses[failure.index].file);
+          console.error(pc.red(`  ✗ ${fileName}: ${describeFailure(failure.error)}`));
+        }
+        process.exit(1);
+      }
 
     } catch (error) {
       logUpdate.done();
-      
+
       if (error instanceof Error) {
         console.error(pc.red(`\nError: ${error.message}`));
       }
-      
+
       process.exit(1);
     }
   });
