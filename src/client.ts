@@ -107,33 +107,23 @@ export class SaferLayerClient {
 
     while (true) {
       try {
-        // Create abort controller for timeout
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeout);
-
-        // Combine signals if user provided one
-        const combinedSignal = signal
-          ? combineSignals(signal, controller.signal)
-          : controller.signal;
-
-        const response = await fetch(url, {
-          method,
-          headers: {
-            'X-Api-Key': this.apiKey,
-            ...headers,
+        const response = await exchange(
+          url,
+          {
+            method,
+            headers: {
+              'X-Api-Key': this.apiKey,
+              ...headers,
+            },
+            body,
           },
-          body,
-          signal: combinedSignal,
-        });
-
-        clearTimeout(timeoutId);
+          timeout,
+          signal
+        );
 
         // Success
         if (response.ok) {
-          if (parseJson) {
-            return await response.json() as T;
-          }
-          return response as unknown as T;
+          return (parseJson ? await response.json() : response) as T;
         }
 
         const retryAfterHeader = response.headers.get('Retry-After');
@@ -204,20 +194,9 @@ export class SaferLayerClient {
     const { timeout = this.timeout, signal } = options;
 
     const url = new URL(path, this.apiUrl).toString();
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeout);
-
-    const combinedSignal = signal
-      ? combineSignals(signal, controller.signal)
-      : controller.signal;
 
     try {
-      const response = await fetch(url, {
-        method,
-        signal: combinedSignal,
-      });
-
-      clearTimeout(timeoutId);
+      const response = await exchange(url, { method }, timeout, signal);
 
       if (!response.ok) {
         await parseErrorResponse(response);
@@ -225,8 +204,6 @@ export class SaferLayerClient {
 
       return await response.json() as T;
     } catch (error) {
-      clearTimeout(timeoutId);
-      
       if (error instanceof SaferLayerError) {
         throw error;
       }
@@ -265,21 +242,39 @@ export class SaferLayerClient {
 }
 
 /**
- * Combine multiple AbortSignals into one.
+ * One HTTP exchange: send the request and read the whole response body,
+ * both under `timeout` and the caller's `signal`. Returns the response with
+ * its body already read, so a timeout or a cancellation also stops a slow
+ * download, and nothing outlives the call: the timer is cleared and the
+ * listener on the caller's signal removed, which a caller that reuses one
+ * signal for many requests (polling does) would otherwise pile up.
  */
-function combineSignals(signal1: AbortSignal, signal2: AbortSignal): AbortSignal {
+async function exchange(
+  url: string,
+  init: RequestInit,
+  timeout: number,
+  signal: AbortSignal | undefined
+): Promise<Response> {
   const controller = new AbortController();
-  
+  const timeoutId = setTimeout(() => controller.abort(), timeout);
   const abort = () => controller.abort();
-  
-  signal1.addEventListener('abort', abort);
-  signal2.addEventListener('abort', abort);
-  
-  if (signal1.aborted || signal2.aborted) {
+  signal?.addEventListener('abort', abort);
+  if (signal?.aborted) {
     controller.abort();
   }
-  
-  return controller.signal;
+
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    const body = await response.arrayBuffer();
+    return new Response(body.byteLength > 0 ? body : null, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', abort);
+  }
 }
 
 export default SaferLayerClient;

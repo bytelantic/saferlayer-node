@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { getEventListeners } from 'node:events';
 import { SaferLayerClient } from '../../src/client.js';
 import {
   MaxRetriesExceededError,
@@ -302,6 +303,63 @@ describe('SaferLayerClient', () => {
   });
 
   describe('request() - Timeout Handling', () => {
+    // A timer left pending keeps Node running until it fires: a script whose
+    // request failed on a network error would hang for the whole timeout.
+    it('leaves no timer behind when fetch throws', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('ECONNREFUSED')));
+      const client = new SaferLayerClient({ apiKey: 'key', maxRetries: 0, timeout: 300_000 });
+
+      await expect(client.request('GET', '/test')).rejects.toBeInstanceOf(MaxRetriesExceededError);
+
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    // Polling sends a request a second with the caller's one signal; every
+    // request used to leave a listener on it for good.
+    it("removes its listener from the caller's signal", async () => {
+      mockFetchResponse({ ok: true, status: 200, body: { success: true } });
+      const client = new SaferLayerClient({ apiKey: 'key' });
+      const shutdown = new AbortController();
+
+      for (let i = 0; i < 3; i++) {
+        await client.request('GET', '/test', { signal: shutdown.signal });
+      }
+
+      expect(getEventListeners(shutdown.signal, 'abort')).toHaveLength(0);
+    });
+
+    it('times out a response whose body stalls', async () => {
+      vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: new Headers(),
+          arrayBuffer: () => new Promise((_, reject) =>
+            init.signal!.addEventListener('abort', () =>
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+            )
+          ),
+        })
+      ));
+      const client = new SaferLayerClient({ apiKey: 'key', timeout: 5000 });
+
+      const promise = client.request('GET', '/download', { parseJson: false });
+      promise.catch(() => {});
+      await vi.advanceTimersByTimeAsync(5000);
+
+      await expect(promise).rejects.toBeInstanceOf(TimeoutError);
+    });
+
+    it('leaves no timer behind after a response', async () => {
+      mockFetchResponse({ ok: true, status: 200, body: { success: true } });
+      const client = new SaferLayerClient({ apiKey: 'key', timeout: 300_000 });
+
+      await client.request('GET', '/test');
+
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
     it('throws error when request exceeds timeout', async () => {
       vi.useRealTimers();
 
