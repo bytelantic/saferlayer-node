@@ -33,6 +33,8 @@ export {
   NotReadyError,
   TimeoutError,
   MaxRetriesExceededError,
+  QuotaExceededError,
+  PayloadTooLargeError,
   PartialFailureError,
 } from './errors/index.js';
 

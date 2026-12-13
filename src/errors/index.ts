@@ -6,12 +6,18 @@ export class SaferLayerError extends Error {
   readonly status?: number;
   /** Original error if wrapped */
   readonly cause?: Error;
+  /**
+   * Machine-readable error code from the API response body, when it sent
+   * one, e.g. `'ENTERPRISE_ONLY'` on a 403 or `'QUOTA_EXCEEDED'` on a 402.
+   */
+  readonly code?: string;
 
-  constructor(message: string, status?: number, cause?: Error) {
+  constructor(message: string, status?: number, cause?: Error, code?: string) {
     super(message);
     this.name = 'SaferLayerError';
     this.status = status;
     this.cause = cause;
+    this.code = code;
     Error.captureStackTrace(this, this.constructor);
   }
 }
@@ -56,6 +62,35 @@ export class NotFoundError extends SaferLayerError {
     this.name = 'NotFoundError';
     this.resource = resource;
     this.resourceId = resourceId;
+  }
+}
+
+/**
+ * Error thrown when the account has no watermarks left for the request (402
+ * with code `QUOTA_EXCEEDED`). One watermark is one image or one PDF page.
+ */
+export class QuotaExceededError extends SaferLayerError {
+  /** Watermarks still available on the account's trial */
+  readonly trialQuota: number;
+  /** Watermarks the rejected request needed: 1 for an image, the page count for a PDF */
+  readonly required: number;
+
+  constructor(message: string, trialQuota: number, required: number) {
+    super(message, 402, undefined, 'QUOTA_EXCEEDED');
+    this.name = 'QuotaExceededError';
+    this.trialQuota = trialQuota;
+    this.required = required;
+  }
+}
+
+/**
+ * Error thrown when the upload exceeds a limit (413): file size, PDF page
+ * count, image dimensions or complexity. The message names the limit.
+ */
+export class PayloadTooLargeError extends SaferLayerError {
+  constructor(message: string) {
+    super(message, 413);
+    this.name = 'PayloadTooLargeError';
   }
 }
 
@@ -154,6 +189,76 @@ export class PartialFailureError extends SaferLayerError {
   }
 }
 
+/** Error code of a 409 sent while a request with the same Idempotency-Key is still being submitted. */
+export const IDEMPOTENCY_IN_PROGRESS = 'IDEMPOTENCY_IN_PROGRESS';
+
+/** The JSON body the API sends with an error response. */
+export interface ErrorBody {
+  error?: string;
+  message?: string;
+  code?: string;
+  trialQuota?: number;
+  required?: number;
+}
+
+/**
+ * Read an error response's JSON body, or undefined when it is not JSON.
+ */
+export async function readErrorBody(response: Response): Promise<ErrorBody | undefined> {
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    return undefined;
+  }
+  return typeof body === 'object' && body !== null ? body as ErrorBody : undefined;
+}
+
+/**
+ * Build the error matching an HTTP error response and its parsed body.
+ */
+export function errorFromResponse(
+  response: Response,
+  body: ErrorBody | undefined,
+  retryAfter?: number
+): SaferLayerError {
+  const message = body?.error || body?.message || response.statusText || 'Unknown error';
+  const code = typeof body?.code === 'string' ? body.code : undefined;
+
+  switch (response.status) {
+    case 400:
+      return new ValidationError(message);
+    case 401:
+      return new AuthenticationError(message);
+    case 402:
+      if (code === 'QUOTA_EXCEEDED') {
+        if (typeof body?.trialQuota !== 'number' || typeof body.required !== 'number') {
+          return new SaferLayerError(
+            `${message} (the 402 QUOTA_EXCEEDED response is missing numeric trialQuota and required fields)`,
+            402,
+            undefined,
+            code
+          );
+        }
+        return new QuotaExceededError(message, body.trialQuota, body.required);
+      }
+      break;
+    case 404:
+      return new NotFoundError(message);
+    case 409:
+      if (code !== IDEMPOTENCY_IN_PROGRESS) {
+        return new NotReadyError(message);
+      }
+      break;
+    case 413:
+      return new PayloadTooLargeError(message);
+    case 503:
+      return new ServiceUnavailableError(message, retryAfter ?? 30);
+  }
+
+  return new SaferLayerError(message, response.status, undefined, code);
+}
+
 /**
  * Parse an HTTP response and throw the appropriate error.
  */
@@ -161,28 +266,5 @@ export async function parseErrorResponse(
   response: Response,
   retryAfter?: number
 ): Promise<never> {
-  let errorMessage = 'Unknown error';
-  
-  try {
-    const body = await response.json() as { error?: string; message?: string };
-    errorMessage = body.error || body.message || errorMessage;
-  } catch {
-    // Response body wasn't JSON, use status text
-    errorMessage = response.statusText || errorMessage;
-  }
-
-  switch (response.status) {
-    case 400:
-      throw new ValidationError(errorMessage);
-    case 401:
-      throw new AuthenticationError(errorMessage);
-    case 404:
-      throw new NotFoundError(errorMessage);
-    case 409:
-      throw new NotReadyError(errorMessage);
-    case 503:
-      throw new ServiceUnavailableError(errorMessage, retryAfter ?? 30);
-    default:
-      throw new SaferLayerError(errorMessage, response.status);
-  }
+  throw errorFromResponse(response, await readErrorBody(response), retryAfter);
 }
