@@ -26,7 +26,7 @@ const DEFAULT_MAX_RETRIES = 3;
  * ```typescript
  * import SaferLayer from '@saferlayer/client';
  *
- * const client = new SaferLayer({ apiKey: 'sl_live_...' });
+ * const client = new SaferLayer({ apiKey: 'sk_...' });
  *
  * // Watermark one or more images
  * const results = await client.watermarks.create({

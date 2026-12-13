@@ -4,7 +4,7 @@
  * Watermark multiple images with progress tracking.
  * 
  * Run with:
- *   SAFERLAYER_API_KEY=sl_live_... npx tsx examples/batch.ts
+ *   SAFERLAYER_API_KEY=sk_... npx tsx examples/batch.ts
  */
 import { writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
