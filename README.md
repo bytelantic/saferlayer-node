@@ -260,35 +260,48 @@ Every request sends the API key in the `X-Api-Key` header.
 This watermarks a PDF with `curl` and `jq`:
 
 ```bash
+set -euo pipefail
 API=https://api.saferlayer.com
 
 # 1. Submit the PDF. Send the same Idempotency-Key on any retry of this
 #    upload, so a retry never creates (and bills) a second job.
 KEY=$(uuidgen)
-ID=$(curl -sS "$API/api/watermarks/pdf" \
+SUBMITTED=$(curl -sS --fail-with-body "$API/api/watermarks/pdf" \
   -H "X-Api-Key: $SAFERLAYER_API_KEY" \
   -H "Idempotency-Key: $KEY" \
   -F "pdf=@contract.pdf;type=application/pdf" \
-  --form-string "watermarkText=Submitted by Jane Doe for ACME Realty" \
-  | jq -r .watermarkId)
+  --form-string "watermarkText=Submitted by Jane Doe for ACME Realty") \
+  || { echo "$SUBMITTED" >&2; exit 1; }
 # Response: { "success": true, "watermarkId": "...", "status": "queued",
 #             "fileType": "pdf", "pageCount": 12 }
+ID=$(echo "$SUBMITTED" | jq -r .watermarkId)
+if [ -z "$ID" ] || [ "$ID" = null ]; then
+  echo "No watermarkId in the response: $SUBMITTED" >&2
+  exit 1
+fi
 
 # 2. Poll until it completes
 while :; do
-  STATUS=$(curl -sS "$API/api/watermarks/$ID" -H "X-Api-Key: $SAFERLAYER_API_KEY")
+  STATUS=$(curl -sS --fail-with-body "$API/api/watermarks/$ID" \
+    -H "X-Api-Key: $SAFERLAYER_API_KEY") \
+    || { echo "$STATUS" >&2; exit 1; }
   echo "$STATUS" | jq -c '{status, pages}'
   case $(echo "$STATUS" | jq -r .status) in
     completed) break ;;
-    failed) echo "$STATUS" | jq .error; exit 1 ;;
+    failed) echo "$STATUS" | jq .error >&2; exit 1 ;;
+    queued|processing) sleep 2 ;;
+    *) echo "Unexpected status: $STATUS" >&2; exit 1 ;;
   esac
-  sleep 2
 done
 
-# 3. Download within 1 hour of completion
-curl -sS -o contract_watermarked.pdf "$API/api/watermarks/$ID/download" \
+# 3. Download within 1 hour of completion. --fail writes no file on an
+#    error, such as the 404 of an expired output.
+curl -sS --fail -o contract_watermarked.pdf "$API/api/watermarks/$ID/download" \
   -H "X-Api-Key: $SAFERLAYER_API_KEY"
 ```
+
+The script stops at the first error: an HTTP error answer, a response without a watermark ID, or a status it does not know.
+A client meant to run unattended should also retry network errors and 5xx answers, and a 503 after its `Retry-After`, sending the same `Idempotency-Key` on a retried submit.
 
 Images work the same way through `POST /api/watermarks` with the file in an `image` field; the download is a PNG.
 Both endpoints also take an optional `skipFilters` field (`isoline`, `bulge`, comma-separated).
