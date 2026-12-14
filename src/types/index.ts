@@ -112,7 +112,10 @@ export interface WatermarkOptions<I extends WatermarkInput | PdfWatermarkInput =
   /**
    * Callback fired when a job's status changes. For a PDF, `status.pages`
    * reports how many pages are done. A promise it returns is awaited
-   * before polling goes on.
+   * before polling goes on, so a wait while polling counts against the
+   * input's `timeout`. A promise that never settles keeps the input, and `create()`,
+   * from finishing: neither the `timeout` nor the `signal` ends that wait,
+   * as with `onComplete`.
    * If it throws (or its promise rejects), polling goes on, since the job
    * will still complete and be billed: its output is downloaded, then the
    * input counts as failed with the first error it threw, as when
@@ -124,7 +127,7 @@ export interface WatermarkOptions<I extends WatermarkInput | PdfWatermarkInput =
    * @param status - The current status
    * @param index - The index of the image in the input array
    */
-  onStatusChange?: (watermarkId: string, status: WatermarkStatus, index: number) => void;
+  onStatusChange?: (watermarkId: string, status: WatermarkStatus, index: number) => unknown;
   
   /**
    * Callback fired when a job completes and its output is downloaded.

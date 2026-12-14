@@ -146,7 +146,8 @@ const results = await client.watermarks.create({
 Every callback receives the index of the input in `watermarks`.
 If `onComplete` throws, that input counts as failed, and its entry in `PartialFailureError.failures` keeps the downloaded `result`, which is already billed.
 If `onStatusChange` throws, or the promise it returns rejects, polling goes on and the output is still downloaded; the input then fails the same way, with the first error the callback threw, and `onComplete` is not called for it.
-A promise `onStatusChange` returns is awaited before polling goes on.
+A promise `onStatusChange` returns is awaited before polling goes on, so a wait while polling counts against the input's `timeout`.
+A promise that never settles keeps the input, and `create()`, from finishing: neither the `timeout` nor the `signal` ends that wait, as with `onComplete`.
 If the job fails or times out anyway, the input fails with that error instead.
 
 `onSubmitError` means no watermark ID was received for the input.
@@ -390,7 +391,7 @@ After that, failures are per input and arrive in a `PartialFailureError` (see [P
 | `SaferLayerError` | Base class of all of the above; `error.status` is the HTTP status and `error.code` the API's error code, e.g. `ENTERPRISE_ONLY` on a 403 |
 
 A failure with a `watermarkId` is an input the API accepted.
-Unless the job itself failed, it may still complete on the API and be billed: after a `TimeoutError`, an error while polling (such as a 401) or a failed download, for example.
+Unless the job itself failed, it may still complete on the API, or may already have, and be billed: after a `TimeoutError`, an error while polling (such as a 401) or a failed download, for example.
 Before submitting such an input again, which would bill it again, check the job with `client.watermarks.getStatus(watermarkId)`.
 Once its `status` is `completed`, its output can be downloaded, for 1 hour after it completed, with `GET /api/watermarks/<watermarkId>/download` and the `X-Api-Key` header (see [REST API](#rest-api)).
 A failure whose `onComplete` or `onStatusChange` threw already has the output in `result`.
@@ -460,6 +461,9 @@ try {
   In 1.x, an error thrown by `onComplete` was ignored and the result still returned, and one thrown by `onStatusChange` while polling was ignored and the job polled again.
   Now the input still runs to its end, then fails with that error, which `onError` receives (see [Callbacks](#callbacks)).
   Its downloaded result, already billed, is in `error.failures[i].result`, not in `error.results`.
+- **A promise `onStatusChange` returns is awaited.**
+  In 1.x it was dropped, and polling went on at once.
+  Now polling waits for it, and a wait while polling counts against the input's `timeout`.
 - **The per-call `timeout` bounds each input, not the whole batch.**
   In 1.x it was one deadline for polling the whole batch, counted once every upload was done, and `create()` itself rejected with a `TimeoutError`.
   Now each input has its own deadline, counted from its own upload, so a batch can run longer than `timeout` in all.

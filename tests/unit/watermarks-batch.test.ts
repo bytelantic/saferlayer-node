@@ -509,6 +509,36 @@ describe('Watermarks.create() batch outcomes', () => {
       expect(polls).toHaveLength(0);
     });
 
+    it('waits for the promise onStatusChange returns before polling again', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+      const polls: Array<'processing' | 'completed'> = ['processing', 'completed'];
+      const pollTimes: number[] = [];
+
+      mockFetchRoutes(({ method, path }) => {
+        if (method === 'POST') return queued('wm_0');
+        if (path.endsWith('/download')) return imageDownload();
+        pollTimes.push(Date.now());
+        return status('wm_0', polls.shift()!);
+      });
+
+      let progressSavedAt = 0;
+      const results = await settle(client.watermarks.create({
+        watermarks: inputs('wm_0'),
+        onStatusChange: async (_id, { status: jobStatus }) => {
+          if (jobStatus === 'processing') {
+            await new Promise(resolve => setTimeout(resolve, 5000));
+            progressSavedAt = Date.now();
+          }
+        },
+      }));
+
+      expect(results.map(r => r.watermarkId)).toEqual(['wm_0']);
+      expect(pollTimes).toHaveLength(2);
+      // The next poll came only after the callback's promise had settled
+      expect(progressSavedAt).toBeGreaterThan(0);
+      expect(pollTimes[1]).toBeGreaterThan(progressSavedAt);
+    });
+
     it('reports the callback\'s own error when onError throws', async () => {
       const client = new SaferLayerClient({ apiKey: 'key' });
       const callbackBug = new Error('bug in onError');
