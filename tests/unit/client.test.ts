@@ -383,8 +383,10 @@ describe('SaferLayerClient', () => {
   });
 
 
-  // The body timeout over a real connection: a mocked fetch cannot show how
-  // fetch's own stream behaves when the request is aborted mid-body.
+  // Timeouts over a real connection: a mocked fetch cannot show how fetch's
+  // own stream behaves when the request is aborted mid-body, and one that
+  // rejects on its own hides whether the client aborts a request whose
+  // response headers never come.
   describe('request() - Response bodies over a real connection', () => {
     let server: Server;
     let apiUrl: string;
@@ -392,6 +394,10 @@ describe('SaferLayerClient', () => {
     beforeEach(async () => {
       vi.useRealTimers();
       server = createServer((req, res) => {
+        if (req.url === '/silent') {
+          // Accepts the request and never answers, not even with headers
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
         if (req.url === '/stall') {
           // One chunk, then nothing, and the response never ends
@@ -433,6 +439,19 @@ describe('SaferLayerClient', () => {
       await expect(client.request('GET', '/stall', { parseJson: false }))
         .rejects.toBeInstanceOf(TimeoutError);
     });
+
+    it('times out a server that never sends response headers', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key', apiUrl, timeout: 400, maxRetries: 0 });
+      const started = Date.now();
+
+      const error = await client.request('GET', '/silent').catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(TimeoutError);
+      expect((error as TimeoutError).message).toBe('Request timed out after 400ms');
+      const elapsed = Date.now() - started;
+      expect(elapsed).toBeGreaterThanOrEqual(390);
+      expect(elapsed).toBeLessThan(2000);
+    }, 5000);
   });
   describe('requestPublic()', () => {
     it('does NOT include Authorization header', async () => {
