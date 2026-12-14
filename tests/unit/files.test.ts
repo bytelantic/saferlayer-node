@@ -68,6 +68,20 @@ describe('isPdf', () => {
     expect(isPdf(MINIMAL_PNG_BUFFER)).toBe(false);
     expect(isPdf(Buffer.alloc(0))).toBe(false);
   });
+
+  // As the API does: it checks the image signatures before looking for %PDF-.
+  it('takes an image whose first bytes also hold %PDF- for an image', () => {
+    const pdfText = Buffer.from('copied from %PDF-1.7 source', 'latin1');
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xfe, 0x00, 0x1d]), pdfText]);
+    const png = Buffer.concat([MINIMAL_PNG_BUFFER.subarray(0, 8), pdfText]);
+    const gif = Buffer.concat([Buffer.from('GIF89a', 'ascii'), pdfText]);
+    const webp = Buffer.concat([Buffer.from('RIFF\0\0\0\0WEBP', 'latin1'), pdfText]);
+
+    for (const image of [jpeg, png, gif, webp]) {
+      expect(image.subarray(0, PDF_HEADER_WINDOW).includes('%PDF-')).toBe(true);
+      expect(isPdf(image)).toBe(false);
+    }
+  });
 });
 
 describe('readHead and detectFileType', () => {

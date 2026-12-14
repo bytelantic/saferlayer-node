@@ -24,7 +24,7 @@ import {
 } from '../errors/index.js';
 import type { BatchFailure, BatchSuccess } from '../errors/index.js';
 import type { SaferLayerClient } from '../client.js';
-import { isPdf, prepareFile, readHead, PDF_HEADER_WINDOW, type FileInput } from '../files.js';
+import { isPdf, prepareFile, readHead, sniffImageMimeType, PDF_HEADER_WINDOW, type FileInput } from '../files.js';
 import { sleep } from '../utils.js';
 
 const POLL_INTERVAL = 1000; // 1 second
@@ -422,11 +422,15 @@ export class Watermarks {
    * be a PDF and an `image` must not be one. Only the first bytes are read.
    */
   private async checkContent(job: Job): Promise<void> {
-    const contentIsPdf = isPdf(await readHead(job.file));
+    const head = await readHead(job.file);
+    const contentIsPdf = isPdf(head);
 
     if (job.fileType === 'pdf' && !contentIsPdf) {
+      const imageType = sniffImageMimeType(head);
       throw new ValidationError(
-        `watermarks[${job.index}].pdf is not a PDF: no %PDF- header in its first ${PDF_HEADER_WINDOW} bytes`,
+        imageType === undefined
+          ? `watermarks[${job.index}].pdf is not a PDF: no %PDF- header in its first ${PDF_HEADER_WINDOW} bytes`
+          : `watermarks[${job.index}].pdf is not a PDF but an image (${imageType}); pass it as image instead`,
         'pdf'
       );
     }

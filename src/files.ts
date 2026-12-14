@@ -50,10 +50,13 @@ export function sniffImageMimeType(buffer: Buffer): string | undefined {
 }
 
 /**
- * Whether the start of a file holds a `%PDF-` header.
+ * Whether the start of a file holds a `%PDF-` header. A file that starts
+ * with an image signature is an image even then (a JPEG whose metadata
+ * holds the text `%PDF-`, say), since the API checks those signatures first.
  */
 export function isPdf(head: Buffer): boolean {
-  return head.subarray(0, PDF_HEADER_WINDOW).includes('%PDF-');
+  return sniffImageMimeType(head) === undefined &&
+    head.subarray(0, PDF_HEADER_WINDOW).includes('%PDF-');
 }
 
 /**

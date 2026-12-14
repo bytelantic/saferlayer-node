@@ -269,13 +269,30 @@ describe('Watermarks.create() with PDFs', () => {
       const mockFetch = completingApi();
 
       const error = await settleRejection(client.watermarks.create({
-        watermarks: [{ pdf: MINIMAL_PNG_BUFFER, text: 'pdf_0' }],
+        watermarks: [{ pdf: Buffer.from('plain text, no header'), text: 'pdf_0' }],
       }));
 
       expect(error).toBeInstanceOf(ValidationError);
       expect(error).toMatchObject({
         field: 'pdf',
         message: 'watermarks[0].pdf is not a PDF: no %PDF- header in its first 1024 bytes',
+      });
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('rejects a pdf input that is an image, even with %PDF- in its first bytes', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+      const mockFetch = completingApi();
+      const pngWithPdfText = Buffer.concat([MINIMAL_PNG_BUFFER, Buffer.from('%PDF-1.7')]);
+
+      const error = await settleRejection(client.watermarks.create({
+        watermarks: [{ pdf: pngWithPdfText, text: 'pdf_0' }],
+      }));
+
+      expect(error).toBeInstanceOf(ValidationError);
+      expect(error).toMatchObject({
+        field: 'pdf',
+        message: 'watermarks[0].pdf is not a PDF but an image (image/png); pass it as image instead',
       });
       expect(mockFetch).not.toHaveBeenCalled();
     });

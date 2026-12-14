@@ -88,7 +88,7 @@ await writeFile('contract_watermarked.pdf', result.pdf);
 // result.metadata.pageCount: number - pages watermarked (one watermark each)
 ```
 
-PDFs are recognized by their content (a `%PDF-` header in the first 1024 bytes), not by their file name.
+PDFs are recognized by their content (a `%PDF-` header in the first 1024 bytes of a file that does not start like a JPEG, PNG, GIF or WEBP image), not by their file name.
 Passing something that is not a PDF as `pdf`, or a PDF as `image`, throws a `ValidationError` before anything is uploaded.
 
 A PDF fails as a whole if any of its pages fails; the error message names the page.
