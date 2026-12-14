@@ -145,7 +145,8 @@ const results = await client.watermarks.create({
 
 Every callback receives the index of the input in `watermarks`.
 If `onComplete` throws, that input counts as failed, and its entry in `PartialFailureError.failures` keeps the downloaded `result`, which is already billed.
-If `onStatusChange` throws, polling goes on and the output is still downloaded; the input then fails the same way, with the first error the callback threw, and `onComplete` is not called for it.
+If `onStatusChange` throws, or the promise it returns rejects, polling goes on and the output is still downloaded; the input then fails the same way, with the first error the callback threw, and `onComplete` is not called for it.
+A promise `onStatusChange` returns is awaited before polling goes on.
 If the job fails or times out anyway, the input fails with that error instead.
 
 `onSubmitError` means no watermark ID was received for the input.

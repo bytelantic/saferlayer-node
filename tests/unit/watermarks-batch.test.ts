@@ -477,6 +477,38 @@ describe('Watermarks.create() batch outcomes', () => {
       expect(kept.fileType === 'image' && Buffer.isBuffer(kept.image)).toBe(true);
     });
 
+    it('treats an async onStatusChange that rejects like one that throws', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+      const onComplete = vi.fn();
+      const onError = vi.fn();
+      const polls: Array<'processing' | 'completed'> = ['processing', 'completed'];
+
+      mockFetchRoutes(({ method, path }) => {
+        if (method === 'POST') return queued('wm_0');
+        return path.endsWith('/download') ? imageDownload() : status('wm_0', polls.shift()!);
+      });
+
+      const error = await settleRejection(client.watermarks.create({
+        watermarks: inputs('wm_0'),
+        onStatusChange: async (_id, { status: jobStatus }) => {
+          if (jobStatus === 'processing') {
+            throw new Error('socket closed while sending progress');
+          }
+        },
+        onComplete,
+        onError,
+      })) as PartialFailureError;
+
+      // No unhandled rejection: the input fails with the callback's error,
+      // after the billed output was downloaded and kept.
+      expect(error.failures).toHaveLength(1);
+      expect(error.failures[0].error.message).toBe('socket closed while sending progress');
+      expect(error.failures[0].result?.watermarkId).toBe('wm_0');
+      expect(onError).toHaveBeenCalledWith('wm_0', error.failures[0].error, 0);
+      expect(onComplete).not.toHaveBeenCalled();
+      expect(polls).toHaveLength(0);
+    });
+
     it('reports the callback\'s own error when onError throws', async () => {
       const client = new SaferLayerClient({ apiKey: 'key' });
       const callbackBug = new Error('bug in onError');

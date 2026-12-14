@@ -36,7 +36,7 @@ type AnyInput = WatermarkInput | PdfWatermarkInput;
 type AnyResult = WatermarkResult | PdfWatermarkResult;
 type Callbacks = WatermarkOptions<AnyInput>;
 /** Passes a job's status on to `onStatusChange`; never throws. */
-type StatusReporter = (watermarkId: string, status: WatermarkStatus) => void;
+type StatusReporter = (watermarkId: string, status: WatermarkStatus) => Promise<void>;
 
 /** One input, validated and classified, as it runs through the batch. */
 interface Job {
@@ -168,13 +168,14 @@ export class Watermarks {
     let watermarkId: string | undefined;
     let downloaded: AnyResult | undefined;
 
-    // An onStatusChange that throws must not stop polling: the job will
-    // still complete and be billed. Its first error fails the input once
-    // the output is downloaded, so the output is kept on the failure.
+    // An onStatusChange that throws, or whose promise rejects, must not
+    // stop polling: the job will still complete and be billed. Its first
+    // error fails the input once the output is downloaded, so the output is
+    // kept on the failure.
     let statusCallbackError: Error | undefined;
-    const reportStatus: StatusReporter = (id, status) => {
+    const reportStatus: StatusReporter = async (id, status) => {
       try {
-        callbacks.onStatusChange?.(id, status, index);
+        await callbacks.onStatusChange?.(id, status, index);
       } catch (error) {
         statusCallbackError ??= toError(error);
       }
@@ -184,7 +185,7 @@ export class Watermarks {
       const submittedId = await limit(() => this.submit(job, requestOptions));
       watermarkId = submittedId;
 
-      reportStatus(submittedId, {
+      await reportStatus(submittedId, {
         success: true,
         watermarkId: submittedId,
         status: 'queued',
@@ -276,7 +277,7 @@ export class Watermarks {
       }
       lastError = undefined;
 
-      reportStatus(watermarkId, status);
+      await reportStatus(watermarkId, status);
 
       if (status.status === 'failed') {
         throw processingError(watermarkId, status);
@@ -286,7 +287,7 @@ export class Watermarks {
         continue;
       }
 
-      reportStatus(watermarkId, { ...status, status: 'downloading' });
+      await reportStatus(watermarkId, { ...status, status: 'downloading' });
       try {
         return await limit(() => this.download(watermarkId, job.fileType, requestOptions));
       } catch (error) {

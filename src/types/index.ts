@@ -111,10 +111,12 @@ export interface WatermarkOptions<I extends WatermarkInput | PdfWatermarkInput =
   
   /**
    * Callback fired when a job's status changes. For a PDF, `status.pages`
-   * reports how many pages are done.
-   * If it throws, polling goes on, since the job will still complete and
-   * be billed: its output is downloaded, then the input counts as failed
-   * with the first error it threw, as when `onComplete` throws. `onError`
+   * reports how many pages are done. A promise it returns is awaited
+   * before polling goes on.
+   * If it throws (or its promise rejects), polling goes on, since the job
+   * will still complete and be billed: its output is downloaded, then the
+   * input counts as failed with the first error it threw, as when
+   * `onComplete` throws. `onError`
    * fires with that error instead of `onComplete`, and the downloaded result
    * is kept on the input's entry in `PartialFailureError.failures`. If the
    * job fails or times out anyway, the input fails with that error instead.
