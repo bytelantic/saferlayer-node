@@ -19,10 +19,13 @@ vi.mock('../../src/files.js', () => ({
   detectFileType: vi.fn().mockResolvedValue('image'),
 }));
 
+// No output file exists yet, and the output directory is writable.
 vi.mock('node:fs/promises', () => ({
   writeFile: vi.fn().mockResolvedValue(undefined),
   mkdir: vi.fn().mockResolvedValue(undefined),
-  access: vi.fn().mockRejectedValue(new Error('ENOENT')),
+  access: vi.fn((_path: string, mode?: number) =>
+    mode === undefined ? Promise.reject(new Error('ENOENT')) : Promise.resolve()
+  ),
 }));
 
 describe('CLI Watermark Command', () => {
@@ -229,6 +232,32 @@ describe('CLI Watermark Command', () => {
         { from: 'user' }
       ).catch(() => {});
 
+      expect(mockExit).toHaveBeenCalledWith(1);
+    });
+
+    it('fails before uploading anything when the output directory is not writable', async () => {
+      process.env.SAFERLAYER_API_KEY = 'sl_key';
+      const { SaferLayerClient } = await import('../../src/client.js');
+      const { access } = await import('node:fs/promises');
+      const { constants } = await import('node:fs');
+
+      const mockCreate = vi.fn();
+      (SaferLayerClient as any).mockImplementation(() => ({
+        watermarks: { create: mockCreate },
+      }));
+      vi.mocked(access).mockImplementationOnce((path, mode) =>
+        mode === constants.W_OK
+          ? Promise.reject(new Error(`EACCES: permission denied, access '${String(path)}'`))
+          : Promise.resolve()
+      );
+
+      await watermarkCommand.parseAsync(
+        ['node', 'test', 'image.jpg', '-t', 'test', '-o', '/read-only'],
+        { from: 'user' }
+      ).catch(() => {});
+
+      expect(mockCreate).not.toHaveBeenCalled();
+      expect(mockConsoleError).toHaveBeenCalledWith(expect.stringContaining('EACCES'));
       expect(mockExit).toHaveBeenCalledWith(1);
     });
   });

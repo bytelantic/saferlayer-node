@@ -1,7 +1,9 @@
 import { Command } from 'commander';
+import { constants } from 'node:fs';
 import { writeFile, mkdir, access } from 'node:fs/promises';
 import { resolve, basename, extname, join } from 'node:path';
 import logUpdate from 'log-update';
+import pLimit from 'p-limit';
 import pc from 'picocolors';
 import { SaferLayerClient } from '../../client.js';
 import { detectFileType } from '../../files.js';
@@ -26,13 +28,19 @@ import {
 } from '../utils.js';
 
 interface FileStatus {
+  /** The file's absolute path */
   file: string;
+  /** The file as named on the command line, to show to the user */
+  label: string;
   status: WatermarkJobStatus | 'pending';
   watermarkId?: string;
   pages?: WatermarkPageProgress;
   error?: string;
   outputPath?: string;
 }
+
+/** How many input files are opened at once to detect their type. */
+const MAX_OPEN_FILES = 20;
 
 /** Extension of the watermarked output: the API returns PNGs for images. */
 const OUTPUT_EXTENSIONS: Record<WatermarkFileType, string> = {
@@ -54,7 +62,8 @@ async function exists(path: string): Promise<boolean> {
  * earlier file of this run already took that name, the first
  * `{name}_watermarked_N{ext}` that is free on disk. Paths are claimed
  * before awaiting the disk check, so files finishing at the same moment
- * never pick the same name.
+ * never pick the same name. Claims ignore case, since on the default
+ * filesystems of macOS and Windows `Doc` and `doc` name the same file.
  */
 async function claimOutputPath(
   outputDir: string,
@@ -63,17 +72,17 @@ async function claimOutputPath(
   claimed: Set<string>
 ): Promise<string> {
   const preferred = join(outputDir, `${baseName}_watermarked${ext}`);
-  if (!claimed.has(preferred)) {
-    claimed.add(preferred);
+  if (!claimed.has(preferred.toLowerCase())) {
+    claimed.add(preferred.toLowerCase());
     return preferred;
   }
 
   for (let counter = 1; ; counter++) {
     const candidate = join(outputDir, `${baseName}_watermarked_${counter}${ext}`);
-    if (claimed.has(candidate)) {
+    if (claimed.has(candidate.toLowerCase())) {
       continue;
     }
-    claimed.add(candidate);
+    claimed.add(candidate.toLowerCase());
     if (!(await exists(candidate))) {
       return candidate;
     }
@@ -89,7 +98,7 @@ function pagesPart(pages: WatermarkPageProgress | undefined): string {
  */
 function renderStatus(statuses: FileStatus[], total: number): string {
   const lines = statuses.map((s) => {
-    const fileName = basename(s.file);
+    const fileName = s.label;
     const idPart = s.watermarkId ? pc.dim(` (${s.watermarkId})`) : '';
 
     switch (s.status) {
@@ -144,6 +153,9 @@ export const watermarkCommand = new Command('watermark')
       if (options.output) {
         await mkdir(outputDir, { recursive: true });
       }
+      // Outputs are written only once processed, and billed: an output
+      // directory that cannot be written would lose every one of them.
+      await access(outputDir, constants.W_OK);
 
       const skipFilters = options.skipFilters
         ? options.skipFilters.split(',').map((f: string) => f.trim()) as FilterName[]
@@ -152,11 +164,15 @@ export const watermarkCommand = new Command('watermark')
       // PDFs are told apart by content, so a scan named .jpg or a file
       // without an extension still goes to the right endpoint.
       const paths = files.map(file => resolve(file));
-      const fileTypes = await Promise.all(paths.map(path => detectFileType(path)));
+      const openFile = pLimit(MAX_OPEN_FILES);
+      const fileTypes = await Promise.all(
+        paths.map(path => openFile(() => detectFileType(path)))
+      );
 
       // Initialize status for each file
-      const fileStatuses: FileStatus[] = paths.map(file => ({
+      const fileStatuses: FileStatus[] = paths.map((file, index) => ({
         file,
+        label: files[index],
         status: 'pending',
       }));
 
@@ -257,8 +273,9 @@ export const watermarkCommand = new Command('watermark')
       if (failures.length > 0) {
         console.error();
         for (const failure of failures) {
-          const fileName = basename(fileStatuses[failure.index].file);
-          console.error(pc.red(`  ✗ ${fileName}: ${describeFailure(failure.error)}`));
+          const { label } = fileStatuses[failure.index];
+          const id = failure.watermarkId ? ` (${failure.watermarkId})` : '';
+          console.error(pc.red(`  ✗ ${label}${id}: ${describeFailure(failure.error)}`));
         }
         process.exit(1);
       }

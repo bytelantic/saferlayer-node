@@ -170,6 +170,14 @@ describe('CLI watermark command with PDFs', () => {
     ]);
   });
 
+  // On macOS and Windows, Doc_watermarked.pdf and doc_watermarked.pdf are
+  // one file: the second output would overwrite the first.
+  it('gives files whose names differ only in case distinct outputs', async () => {
+    await run({ 'Doc.pdf': TWO_PAGE_PDF_BUFFER, 'nested/doc.pdf': TWO_PAGE_PDF_BUFFER }, succeedAll);
+
+    expect((await readdir(outputDir)).sort()).toEqual(['Doc_watermarked.pdf', 'doc_watermarked_1.pdf']);
+  });
+
   it('shows page progress on the status line', async () => {
     await run({ 'contract.pdf': TWO_PAGE_PDF_BUFFER }, async (options) => {
       options.onStatusChange?.('wm_0', {
@@ -214,11 +222,11 @@ describe('CLI watermark command with PDFs', () => {
         await options.onComplete?.('wm_3', id, 3);
 
         const quota = new QuotaExceededError('Trial quota exceeded', 12, 50);
-        const tooLarge = new PayloadTooLargeError('PDF has 61 pages; the limit is 50');
+        const tooComplex = new PayloadTooLargeError('Page 3: Page is too complex to watermark');
         options.onSubmitError?.(quota, 1);
-        options.onSubmitError?.(tooLarge, 2);
+        options.onError?.('wm_2', tooComplex, 2);
         throw new PartialFailureError(
-          [{ index: 1, error: quota }, { index: 2, error: tooLarge }],
+          [{ index: 1, error: quota }, { index: 2, watermarkId: 'wm_2', error: tooComplex }],
           [{ index: 0, result: contract }, { index: 3, result: id }]
         );
       }
@@ -231,8 +239,9 @@ describe('CLI watermark command with PDFs', () => {
     expect(logged()).toContain('Failed: 2');
     expect(logged()).toContain('Watermarks used: 51 (50 PDF pages + 1 image)');
 
-    expect(errored()).toContain('✗ annex.pdf: Quota exceeded: needs 50 watermarks, 12 remaining');
-    expect(errored()).toContain('✗ huge.pdf: PDF has 61 pages; the limit is 50');
+    // Named as on the command line, with the watermark ID once there is one
+    expect(errored()).toContain(`✗ ${join(scratch.dir, 'annex.pdf')}: Quota exceeded: needs 50 watermarks, 12 remaining`);
+    expect(errored()).toContain(`✗ ${join(scratch.dir, 'huge.pdf')} (wm_2): Page 3: Page is too complex to watermark`);
     expect(mockExit).toHaveBeenCalledWith(1);
 
     const lastFrame = stripAnsi(String(logUpdate.mock.calls.at(-1)![0]));
@@ -247,7 +256,7 @@ describe('CLI watermark command with PDFs', () => {
       throw new PartialFailureError([{ index: 0, error: forbidden }], []);
     });
 
-    expect(errored()).toContain('✗ contract.pdf: This API key needs an Enterprise account');
+    expect(errored()).toContain('contract.pdf: This API key needs an Enterprise account');
     expect(logged()).toContain('Watermarks used: 0');
     expect(mockExit).toHaveBeenCalledWith(1);
   });
