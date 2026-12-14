@@ -242,6 +242,8 @@ While PDFs process, the status line shows their pages, e.g. `contract.pdf proces
 The summary reports the watermarks used, e.g. `Watermarks used: 51 (50 PDF pages + 1 image)`.
 
 If some files fail, the others are still written, each failure is listed with its reason, and the command exits with code 1.
+If writing a finished file's output fails, the CLI tries once more under the next free name, such as `contract_watermarked_1.pdf`.
+If that fails too, the output still counts in `Watermarks used`, since it is billed, and the CLI prints how to download it within the hour.
 
 #### health
 

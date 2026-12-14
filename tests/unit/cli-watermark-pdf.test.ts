@@ -1,4 +1,4 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import logUpdateModule from 'log-update';
@@ -11,6 +11,7 @@ import {
   SaferLayerError,
   ValidationError,
 } from '../../src/errors/index.js';
+import type { BatchFailure, BatchSuccess } from '../../src/errors/index.js';
 import type {
   PdfWatermarkInput,
   PdfWatermarkResult,
@@ -247,6 +248,45 @@ describe('CLI watermark command with PDFs', () => {
     const lastFrame = stripAnsi(String(logUpdate.mock.calls.at(-1)![0]));
     expect(lastFrame).toContain('Processing 4/4 file(s)...');
     expect(lastFrame).toContain('annex.pdf Quota exceeded: needs 50 watermarks, 12 remaining');
+  });
+
+  // The SDK keeps an output whose write failed in onComplete on its failure;
+  // it is billed, so the CLI writes it again under the next free name.
+  it('writes an output again under the next free name when its first write fails', async () => {
+    // A directory left at the output name makes the first write fail
+    await mkdir(join(outputDir, 'contract_watermarked.pdf'), { recursive: true });
+
+    await run(
+      { 'contract.pdf': TWO_PAGE_PDF_BUFFER, 'id.png': MINIMAL_PNG_BUFFER },
+      async (options) => {
+        const results: BatchSuccess[] = [];
+        const failures: BatchFailure[] = [];
+        for (const [index, input] of options.watermarks.entries()) {
+          const result = resultFor(input, index, 50);
+          try {
+            await options.onComplete?.(result.watermarkId, result, index);
+            results.push({ index, result });
+          } catch (error) {
+            options.onError?.(result.watermarkId, error as Error, index);
+            failures.push({ index, watermarkId: result.watermarkId, error: error as Error, result });
+          }
+        }
+        throw new PartialFailureError(failures, results);
+      }
+    );
+
+    expect(await readFile(join(outputDir, 'contract_watermarked_1.pdf'))).toEqual(WATERMARKED_PDF);
+    expect(await readFile(join(outputDir, 'id_watermarked.png'))).toEqual(WATERMARKED_PNG);
+
+    expect(logged()).toContain('✓ Completed 2 file(s)');
+    expect(logged()).toContain('Successful: 2');
+    expect(logged()).toContain('Watermarks used: 51 (50 PDF pages + 1 image)');
+    expect(errored()).toContain(`! ${join(scratch.dir, 'contract.pdf')} (wm_0): EISDIR`);
+    expect(errored()).toContain(`written to ${join(outputDir, 'contract_watermarked_1.pdf')} instead`);
+    expect(mockExit).not.toHaveBeenCalled();
+
+    const lastFrame = stripAnsi(String(logUpdate.mock.calls.at(-1)![0]));
+    expect(lastFrame).toContain(`contract.pdf done → ${join(outputDir, 'contract_watermarked_1.pdf')}`);
   });
 
   it('says the key needs an Enterprise account on a 403 ENTERPRISE_ONLY', async () => {

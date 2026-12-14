@@ -193,13 +193,34 @@ export const watermarkCommand = new Command('watermark')
       // Track claimed output filenames to avoid collisions
       const claimedPaths = new Set<string>();
 
+      // Write a file's output under its next free output name
+      const writeOutput = async (index: number, result: WatermarkResult | PdfWatermarkResult) => {
+        const originalFile = fileStatuses[index].file;
+        const baseName = basename(originalFile, extname(originalFile));
+        const outputPath = await claimOutputPath(
+          outputDir,
+          baseName,
+          OUTPUT_EXTENSIONS[result.fileType],
+          claimedPaths
+        );
+
+        await writeFile(outputPath, outputBytes(result));
+        fileStatuses[index].status = 'completed';
+        fileStatuses[index].outputPath = outputPath;
+        render();
+      };
+
       const startTime = Date.now();
 
       // Initial render
       render();
 
       let results: Array<WatermarkResult | PdfWatermarkResult>;
-      let failures: BatchFailure[] = [];
+      const failures: BatchFailure[] = [];
+      // Outputs whose write failed in onComplete but succeeded on the retry
+      const rewritten: BatchFailure[] = [];
+      // Why the retry failed, for billed outputs that could not be written
+      const rewriteErrors = new Map<number, Error>();
       try {
         results = await client.watermarks.create({
           watermarks: inputs,
@@ -216,21 +237,7 @@ export const watermarkCommand = new Command('watermark')
             }
             render();
           },
-          onComplete: async (_id, result, index) => {
-            const originalFile = fileStatuses[index].file;
-            const baseName = basename(originalFile, extname(originalFile));
-            const outputPath = await claimOutputPath(
-              outputDir,
-              baseName,
-              OUTPUT_EXTENSIONS[result.fileType],
-              claimedPaths
-            );
-
-            await writeFile(outputPath, outputBytes(result));
-            fileStatuses[index].status = 'completed';
-            fileStatuses[index].outputPath = outputPath;
-            render();
-          },
+          onComplete: (_id, result, index) => writeOutput(index, result),
           onError: (_id, error, index) => markFailed(index, error),
           onSubmitError: (error, index) => markFailed(index, error),
         });
@@ -240,8 +247,23 @@ export const watermarkCommand = new Command('watermark')
         }
         // Every file that succeeded was already written by onComplete.
         results = error.results.map(r => r.result);
-        failures = error.failures;
-        for (const failure of failures) {
+        for (const failure of error.failures) {
+          // The output was downloaded, and billed, but writing it failed:
+          // try once more, under the next free name, before giving it up.
+          if (failure.result !== undefined) {
+            try {
+              await writeOutput(failure.index, failure.result);
+              results.push(failure.result);
+              rewritten.push(failure);
+              continue;
+            } catch (writeError) {
+              rewriteErrors.set(
+                failure.index,
+                writeError instanceof Error ? writeError : new Error(String(writeError))
+              );
+            }
+          }
+          failures.push(failure);
           fileStatuses[failure.index].status = 'failed';
           fileStatuses[failure.index].error = describeFailure(failure.error);
         }
@@ -264,11 +286,23 @@ export const watermarkCommand = new Command('watermark')
       if (failures.length > 0) {
         console.log(pc.dim('  Failed:'), pc.red(failures.length.toString()));
       }
-      console.log(pc.dim('  Watermarks used:'), formatWatermarkUsage(results));
+      // Outputs that were billed but could not be written were used too
+      const unwritten = failures.flatMap(f => (f.result === undefined ? [] : [f.result]));
+      console.log(pc.dim('  Watermarks used:'), formatWatermarkUsage([...results, ...unwritten]));
       console.log(pc.dim('  Total time:'), formatDuration(totalTime));
 
       const totalBytes = results.reduce((sum, r) => sum + outputBytes(r).length, 0);
       console.log(pc.dim('  Total size:'), formatBytes(totalBytes));
+
+      if (rewritten.length > 0) {
+        console.error();
+        for (const failure of rewritten) {
+          const { label, outputPath } = fileStatuses[failure.index];
+          console.error(pc.yellow(
+            `  ! ${label} (${failure.watermarkId}): ${describeFailure(failure.error)}; written to ${outputPath} instead`
+          ));
+        }
+      }
 
       if (failures.length > 0) {
         console.error();
@@ -276,6 +310,13 @@ export const watermarkCommand = new Command('watermark')
           const { label } = fileStatuses[failure.index];
           const id = failure.watermarkId ? ` (${failure.watermarkId})` : '';
           console.error(pc.red(`  ✗ ${label}${id}: ${describeFailure(failure.error)}`));
+          const rewriteError = rewriteErrors.get(failure.index);
+          if (rewriteError !== undefined) {
+            console.error(pc.red(
+              `    Its output is billed, and writing it again failed too (${rewriteError.message}). ` +
+              `Download it within 1 hour with GET /api/watermarks/${failure.watermarkId}/download`
+            ));
+          }
         }
         process.exit(1);
       }

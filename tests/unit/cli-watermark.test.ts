@@ -1,5 +1,8 @@
+import { basename } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { watermarkCommand } from '../../src/cli/commands/watermark.js';
+import { PartialFailureError } from '../../src/errors/index.js';
+import type { WatermarkOptions, WatermarkResult } from '../../src/types/index.js';
 
 // Mock dependencies
 vi.mock('../../src/client.js', () => ({
@@ -258,6 +261,55 @@ describe('CLI Watermark Command', () => {
 
       expect(mockCreate).not.toHaveBeenCalled();
       expect(mockConsoleError).toHaveBeenCalledWith(expect.stringContaining('EACCES'));
+      expect(mockExit).toHaveBeenCalledWith(1);
+    });
+
+    it('says how to download a billed output it could not write, even on a retry', async () => {
+      process.env.SAFERLAYER_API_KEY = 'sl_key';
+      const { SaferLayerClient } = await import('../../src/client.js');
+      const { writeFile } = await import('node:fs/promises');
+
+      // Like the SDK: an output whose onComplete threw is kept on its failure
+      const output: WatermarkResult = {
+        fileType: 'image',
+        watermarkId: 'wm_1',
+        image: Buffer.from('img'),
+        metadata: { originalSize: { width: 1, height: 1 }, watermarkedSize: { width: 1, height: 1 }, processingTime: 1 },
+      };
+      const mockCreate = vi.fn(async (options: WatermarkOptions) => {
+        try {
+          await options.onComplete?.('wm_1', output, 0);
+        } catch (error) {
+          options.onError?.('wm_1', error as Error, 0);
+          throw new PartialFailureError([{ index: 0, watermarkId: 'wm_1', error: error as Error, result: output }], []);
+        }
+        return [output];
+      });
+      (SaferLayerClient as any).mockImplementation(() => ({
+        watermarks: { create: mockCreate },
+      }));
+      vi.mocked(writeFile)
+        .mockRejectedValueOnce(new Error("ENOSPC: no space left on device, open 'image_watermarked.png'"))
+        .mockRejectedValueOnce(new Error("ENOSPC: no space left on device, open 'image_watermarked_1.png'"));
+
+      await watermarkCommand.parseAsync(['image.jpg', '-t', 'test'], { from: 'user' }).catch(() => {});
+
+      // Written once more, under the next free name
+      expect(vi.mocked(writeFile).mock.calls.map(([path]) => basename(String(path))))
+        .toEqual(['image_watermarked.png', 'image_watermarked_1.png']);
+
+      const stripAnsi = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, '');
+      const logged = mockConsoleLog.mock.calls.map(args => stripAnsi(args.join(' '))).join('\n');
+      const errored = mockConsoleError.mock.calls.map(args => stripAnsi(args.join(' '))).join('\n');
+      expect(logged).toContain('Successful: 0');
+      expect(logged).toContain('Failed: 1');
+      // Billed, so counted as used
+      expect(logged).toContain('Watermarks used: 1 (1 image)');
+      expect(errored).toContain("✗ image.jpg (wm_1): ENOSPC: no space left on device, open 'image_watermarked.png'");
+      expect(errored).toContain(
+        "Its output is billed, and writing it again failed too (ENOSPC: no space left on device, open 'image_watermarked_1.png'). " +
+        'Download it within 1 hour with GET /api/watermarks/wm_1/download'
+      );
       expect(mockExit).toHaveBeenCalledWith(1);
     });
   });
