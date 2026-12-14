@@ -111,6 +111,12 @@ describe('watermarks.create() result types', () => {
     await client.watermarks.create({ watermarks: [{ image: buffer, text: 'x', skipFilters: ['blur'] }] });
   });
 
+  it('types results from any-typed inputs as the union, since any input could be a PDF', async () => {
+    const inputs: any[] = [];
+    expectTypeOf(await client.watermarks.create({ watermarks: inputs }))
+      .toEqualTypeOf<(WatermarkResult | PdfWatermarkResult)[]>();
+  });
+
   it('maps input types to result types with ResultFor', () => {
     expectTypeOf<ResultFor<WatermarkInput>>().toEqualTypeOf<WatermarkResult>();
     expectTypeOf<ResultFor<PdfWatermarkInput>>().toEqualTypeOf<PdfWatermarkResult>();
@@ -130,5 +136,7 @@ describe('status and error types', () => {
     expectTypeOf<PartialFailureError['results']>().toEqualTypeOf<BatchSuccess[]>();
     expectTypeOf<BatchSuccess['result']>().toEqualTypeOf<WatermarkResult | PdfWatermarkResult>();
     expectTypeOf<PartialFailureError['failures'][number]['watermarkId']>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<PartialFailureError['failures'][number]['result']>()
+      .toEqualTypeOf<WatermarkResult | PdfWatermarkResult | undefined>();
   });
 });

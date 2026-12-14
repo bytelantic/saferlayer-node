@@ -144,7 +144,7 @@ const results = await client.watermarks.create({
 ```
 
 Every callback receives the index of the input in `watermarks`.
-If `onComplete` throws, that input counts as failed.
+If `onComplete` throws, that input counts as failed, and its entry in `PartialFailureError.failures` keeps the downloaded `result`, which is already billed.
 
 `onSubmitError` means no watermark ID was received for the input.
 If the API answered the upload with a 4xx (such as a 400, 402 or 413), no job exists and nothing was billed.
@@ -430,6 +430,8 @@ try {
   Inside `failures`, a `ValidationError` or `PayloadTooLargeError` is an input the API refused, at upload or while processing.
 - **The new `onSubmitError` callback** reports inputs that failed before a watermark ID came back; `onError` still reports jobs the API accepted.
 - **`WatermarkResult` and `WatermarkStatus` have a `fileType` field**, which code that builds them by hand, in tests for example, must now set.
+- **Inputs typed `any` give results typed `WatermarkResult | PdfWatermarkResult`**, since an `any` input could be a PDF, so reading `result.image` no longer compiles.
+  Type the inputs as `WatermarkInput[]` to get `WatermarkResult[]` back, or narrow each result by `result.fileType`.
 - **The CLI exits with code 1 when any file fails**, after writing every file that succeeded.
   In 1.x it exited with 0 if at least one file succeeded.
 - **Node.js 20 or higher** is required.

@@ -172,6 +172,11 @@ export interface BatchFailure {
   watermarkId?: string;
   /** The underlying error reported for this input */
   error: Error;
+  /**
+   * The finished watermark, when it was downloaded but `onComplete` threw.
+   * It is already billed, so use it rather than submitting the input again.
+   */
+  result?: WatermarkResult | PdfWatermarkResult;
 }
 
 /**

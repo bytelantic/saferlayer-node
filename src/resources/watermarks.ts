@@ -49,7 +49,11 @@ interface Job {
 
 /** An input's failure, with its watermark ID once the API accepted it. */
 class InputFailure {
-  constructor(readonly error: Error, readonly watermarkId?: string) {}
+  constructor(
+    readonly error: Error,
+    readonly watermarkId?: string,
+    readonly result?: AnyResult
+  ) {}
 }
 
 /**
@@ -123,6 +127,7 @@ export class Watermarks {
         index,
         watermarkId: outcome.reason.watermarkId,
         error: outcome.reason.error,
+        result: outcome.reason.result,
       });
     });
 
@@ -159,6 +164,7 @@ export class Watermarks {
   ): Promise<AnyResult> {
     const { index, fileType } = job;
     let watermarkId: string | undefined;
+    let downloaded: AnyResult | undefined;
 
     try {
       const submittedId = await limit(() => this.submit(job, requestOptions));
@@ -172,6 +178,7 @@ export class Watermarks {
       }, index);
 
       const result = await this.waitForResult(submittedId, job, callbacks, limit, requestOptions);
+      downloaded = result;
       await callbacks.onComplete?.(submittedId, result, index);
       return result;
     } catch (error) {
@@ -183,9 +190,9 @@ export class Watermarks {
           callbacks.onError?.(watermarkId, failure, index);
         }
       } catch (callbackError) {
-        throw new InputFailure(toError(callbackError), watermarkId);
+        throw new InputFailure(toError(callbackError), watermarkId, downloaded);
       }
-      throw new InputFailure(failure, watermarkId);
+      throw new InputFailure(failure, watermarkId, downloaded);
     }
   }
 

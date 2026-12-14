@@ -121,7 +121,8 @@ export interface WatermarkOptions<I extends WatermarkInput | PdfWatermarkInput =
   /**
    * Callback fired when a job completes and its output is downloaded.
    * If it throws (or its promise rejects), the input counts as failed:
-   * `onError` fires with that error and the input is not in the results.
+   * `onError` fires with that error, and the downloaded result is kept on the
+   * input's entry in `PartialFailureError.failures`, not in the results.
    * @param watermarkId - The watermark job ID
    * @param result - The completed watermark result
    * @param index - The index of the image in the input array

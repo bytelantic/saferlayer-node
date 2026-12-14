@@ -397,8 +397,13 @@ describe('Watermarks.create() batch outcomes', () => {
       })) as PartialFailureError;
 
       expect(error.results.map(r => r.index)).toEqual([0]);
-      expect(error.failures).toEqual([{ index: 1, watermarkId: 'wm_1', error: diskFull }]);
+      expect(error.failures).toEqual([{ index: 1, watermarkId: 'wm_1', error: diskFull, result: expect.anything() }]);
       expect(onError).toHaveBeenCalledWith('wm_1', diskFull, 1);
+      // The output was downloaded and billed before onComplete threw, so it is kept
+      const kept = error.failures[0].result!;
+      expect(kept.fileType).toBe('image');
+      expect(kept.watermarkId).toBe('wm_1');
+      expect(kept.fileType === 'image' && Buffer.isBuffer(kept.image)).toBe(true);
     });
 
     it('reports the callback\'s own error when onError throws', async () => {
