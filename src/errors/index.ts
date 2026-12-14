@@ -170,6 +170,12 @@ export interface BatchFailure {
    * submitted when time ran out gives), a network failure, a 5xx, a
    * cancellation, or a 2xx answer without a watermark ID, the API may still
    * have created, and billed, a job.
+   *
+   * When it is set, the API accepted the input. Unless the job itself
+   * failed, it may still complete and be billed, after a `TimeoutError`
+   * for one: check `watermarks.getStatus(watermarkId)` before submitting
+   * the input again. A completed job's output can be downloaded for 1 hour
+   * after it completes with `GET /api/watermarks/<watermarkId>/download`.
    */
   watermarkId?: string;
   /** The underlying error reported for this input */

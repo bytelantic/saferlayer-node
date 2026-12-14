@@ -203,7 +203,7 @@ console.log(health.data.timestamp);         // '2024-01-15T12:00:00.000Z'
 A 12-page PDF uses 12 watermarks.
 
 Watermarked outputs can be downloaded for 1 hour after they complete.
-The SDK and CLI download each output as soon as it is ready; the window matters if you use the REST API directly.
+The SDK and CLI download each output as soon as it is ready; the window matters if you use the REST API directly, or to recover the output of an input that failed after the API accepted it (see [Error Handling](#error-handling)).
 
 ## CLI
 
@@ -364,9 +364,15 @@ After that, failures are per input and arrive in a `PartialFailureError` (see [P
 | `PayloadTooLargeError` | Over a limit (413): the request size, a PDF's page count, image dimensions, or a PDF page too complex to watermark (the message names the page). A request over the size limit is refused before it reaches the API, so its message names no limit |
 | `NotFoundError` | Unknown watermark, or its output expired (404) |
 | `ServiceUnavailableError` | Service overloaded (503) after all retries; `error.retryAfter` in seconds |
-| `TimeoutError` | The input did not finish in time; `error.timeoutMs`. If the API kept answering with an error until then, such as a 500, the message names the last one, which is also `error.cause` |
+| `TimeoutError` | The input did not finish in time; `error.timeoutMs`. If the API kept answering with an error until then, such as a 500, the message names the last one, which is also `error.cause`. With a `watermarkId`, the job may still complete and be billed (see below) |
 | `MaxRetriesExceededError` | Network failures outlasted all retries; `error.attempts` |
 | `SaferLayerError` | Base class of all of the above; `error.status` is the HTTP status and `error.code` the API's error code, e.g. `ENTERPRISE_ONLY` on a 403 |
+
+A failure with a `watermarkId` is an input the API accepted.
+Unless the job itself failed, it may still complete on the API and be billed: after a `TimeoutError`, an error while polling (such as a 401) or a failed download, for example.
+Before submitting such an input again, which would bill it again, check the job with `client.watermarks.getStatus(watermarkId)`.
+Once its `status` is `completed`, its output can be downloaded, for 1 hour after it completed, with `GET /api/watermarks/<watermarkId>/download` and the `X-Api-Key` header (see [REST API](#rest-api)).
+A failure whose `onComplete` or `onStatusChange` threw already has the output in `result`.
 
 ```typescript
 import SaferLayer, {

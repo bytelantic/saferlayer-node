@@ -139,6 +139,13 @@ export interface WatermarkOptions<I extends WatermarkInput | PdfWatermarkInput =
    * Callback fired when a job the API accepted fails: processing failed,
    * it timed out, polling or the download hit a non-retryable error, or
    * `onComplete` or `onStatusChange` threw.
+   *
+   * Unless the job itself failed, it may still complete on the API and be
+   * billed, so check `watermarks.getStatus(watermarkId)` before submitting
+   * the input again. A completed job's output can be downloaded for 1 hour
+   * after it completes with `GET /api/watermarks/<watermarkId>/download`
+   * (see the README's REST API section). When a callback threw after the
+   * download, the output is already on the failure's `result`.
    * @param watermarkId - The watermark job ID
    * @param error - The error that occurred
    * @param index - The index of the image in the input array
