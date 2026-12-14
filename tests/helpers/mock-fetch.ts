@@ -32,6 +32,7 @@ export function createMockResponse(options: MockResponseOptions = {}): Response 
   } = options;
 
   const headersObj = new Headers(headers);
+  const bytes = bodyBytes(body);
 
   return {
     ok,
@@ -40,10 +41,14 @@ export function createMockResponse(options: MockResponseOptions = {}): Response 
     headers: headersObj,
     json: vi.fn().mockResolvedValue(body),
     text: vi.fn().mockResolvedValue(JSON.stringify(body)),
-    arrayBuffer: vi.fn().mockResolvedValue(bodyBytes(body)),
+    arrayBuffer: vi.fn().mockResolvedValue(bytes),
     blob: vi.fn().mockResolvedValue(new Blob([JSON.stringify(body)])),
     clone: vi.fn().mockReturnThis(),
-    body: null,
+    // A fresh stream on every read, since one mock response can answer
+    // many requests (the client reads the body through this stream).
+    get body() {
+      return new Blob([bytes]).stream();
+    },
     bodyUsed: false,
     redirected: false,
     type: 'basic' as const,

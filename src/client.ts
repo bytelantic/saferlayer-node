@@ -243,11 +243,16 @@ export class SaferLayerClient {
 
 /**
  * One HTTP exchange: send the request and read the whole response body,
- * both under `timeout` and the caller's `signal`. Returns the response with
- * its body already read, so a timeout or a cancellation also stops a slow
- * download, and nothing outlives the call: the timer is cleared and the
- * listener on the caller's signal removed, which a caller that reuses one
- * signal for many requests (polling does) would otherwise pile up.
+ * under `timeout` and the caller's `signal`. Until the response headers
+ * arrive, the exchange may take `timeout` milliseconds in all. After that,
+ * the body may take as long as it keeps arriving, and times out only when
+ * no data arrives for `timeout` milliseconds: a large download on a slow
+ * link completes, and a stalled one does not hang.
+ *
+ * Returns the response with its body already read, and nothing outlives
+ * the call: the timer is cleared and the listener on the caller's signal
+ * removed, which a caller that reuses one signal for many requests
+ * (polling does) would otherwise pile up.
  */
 async function exchange(
   url: string,
@@ -256,7 +261,11 @@ async function exchange(
   signal: AbortSignal | undefined
 ): Promise<Response> {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeout);
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const restartTimer = () => {
+    clearTimeout(timeoutId);
+    timeoutId = setTimeout(() => controller.abort(), timeout);
+  };
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort);
   if (signal?.aborted) {
@@ -264,8 +273,23 @@ async function exchange(
   }
 
   try {
+    restartTimer();
     const response = await fetch(url, { ...init, signal: controller.signal });
-    const body = await response.arrayBuffer();
+
+    const chunks: Uint8Array[] = [];
+    if (response.body) {
+      const reader = response.body.getReader();
+      while (true) {
+        restartTimer();
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        chunks.push(value);
+      }
+    }
+
+    const body = Buffer.concat(chunks);
     return new Response(body.byteLength > 0 ? body : null, {
       status: response.status,
       statusText: response.statusText,

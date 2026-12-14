@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { getEventListeners } from 'node:events';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { SaferLayerClient } from '../../src/client.js';
 import {
   MaxRetriesExceededError,
@@ -328,29 +330,6 @@ describe('SaferLayerClient', () => {
       expect(getEventListeners(shutdown.signal, 'abort')).toHaveLength(0);
     });
 
-    it('times out a response whose body stalls', async () => {
-      vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) =>
-        Promise.resolve({
-          ok: true,
-          status: 200,
-          statusText: 'OK',
-          headers: new Headers(),
-          arrayBuffer: () => new Promise((_, reject) =>
-            init.signal!.addEventListener('abort', () =>
-              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
-            )
-          ),
-        })
-      ));
-      const client = new SaferLayerClient({ apiKey: 'key', timeout: 5000 });
-
-      const promise = client.request('GET', '/download', { parseJson: false });
-      promise.catch(() => {});
-      await vi.advanceTimersByTimeAsync(5000);
-
-      await expect(promise).rejects.toBeInstanceOf(TimeoutError);
-    });
-
     it('leaves no timer behind after a response', async () => {
       mockFetchResponse({ ok: true, status: 200, body: { success: true } });
       const client = new SaferLayerClient({ apiKey: 'key', timeout: 300_000 });
@@ -403,6 +382,59 @@ describe('SaferLayerClient', () => {
     });
   });
 
+
+  // The body timeout over a real connection: a mocked fetch cannot show how
+  // fetch's own stream behaves when the request is aborted mid-body.
+  describe('request() - Response bodies over a real connection', () => {
+    let server: Server;
+    let apiUrl: string;
+
+    beforeEach(async () => {
+      vi.useRealTimers();
+      server = createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        if (req.url === '/stall') {
+          // One chunk, then nothing, and the response never ends
+          res.write(Buffer.alloc(1024));
+          return;
+        }
+        // Ten 1 KB chunks, 100 ms apart: the body takes about a second
+        let sent = 0;
+        const timer = setInterval(() => {
+          res.write(Buffer.alloc(1024, sent));
+          sent++;
+          if (sent === 10) {
+            clearInterval(timer);
+            res.end();
+          }
+        }, 100);
+      });
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+      apiUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+
+    afterEach(async () => {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    });
+
+    it('completes a body that keeps arriving for longer than the timeout', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key', apiUrl, timeout: 400, maxRetries: 0 });
+
+      const response = await client.request<Response>('GET', '/slow', { parseJson: false });
+
+      const body = Buffer.from(await response.arrayBuffer());
+      expect(body).toHaveLength(10 * 1024);
+      expect(body[9 * 1024]).toBe(9);
+    });
+
+    it('times out a body that stops arriving', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key', apiUrl, timeout: 400, maxRetries: 0 });
+
+      await expect(client.request('GET', '/stall', { parseJson: false }))
+        .rejects.toBeInstanceOf(TimeoutError);
+    });
+  });
   describe('requestPublic()', () => {
     it('does NOT include Authorization header', async () => {
       const mockFetch = mockFetchResponse({
