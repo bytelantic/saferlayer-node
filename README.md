@@ -248,6 +248,7 @@ If writing a finished file's output fails, the CLI tries once more under the nex
 A write that fails leaves no partial file behind.
 If the second write fails too, the output still counts in `Watermarks used`, since it is billed, and the CLI prints the time until which it can be downloaded, 1 hour after it completed.
 A file the API accepted but that failed later without the job failing, on a timeout for example, may still complete and be billed: the CLI says so, with the request that checks it.
+If the job had already completed and only its download failed, the CLI says it is billed and prints the time until which it can be downloaded.
 
 #### health
 

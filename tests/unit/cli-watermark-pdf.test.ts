@@ -314,6 +314,31 @@ describe('CLI watermark command with PDFs', () => {
     expect(mockExit).toHaveBeenCalledWith(1);
   });
 
+  it('says a file whose download failed after its job completed is billed, and until when to download it', async () => {
+    // The job completes at 13:03, local time
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 0, 1, 13, 3));
+    try {
+      await run({ 'contract.pdf': TWO_PAGE_PDF_BUFFER }, async (options) => {
+        options.onStatusChange?.('wm_0', { success: true, watermarkId: 'wm_0', status: 'completed', fileType: 'pdf' }, 0);
+        options.onStatusChange?.('wm_0', { success: true, watermarkId: 'wm_0', status: 'downloading', fileType: 'pdf' }, 0);
+        vi.setSystemTime(new Date(2026, 0, 1, 13, 4));
+        const revoked = new SaferLayerError('Invalid API key', 401);
+        options.onError?.('wm_0', revoked, 0);
+        throw new PartialFailureError([{ index: 0, watermarkId: 'wm_0', error: revoked }], []);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(errored()).toContain(
+      'It completed and is billed, but downloading it failed. Download it before 14:03, 1 hour after it completed, ' +
+      'with GET /api/watermarks/wm_0/download and your X-Api-Key header'
+    );
+    expect(errored()).not.toContain('may still complete');
+    expect(mockExit).toHaveBeenCalledWith(1);
+  });
+
   it('says the key needs an Enterprise account on a 403 ENTERPRISE_ONLY', async () => {
     await run({ 'contract.pdf': TWO_PAGE_PDF_BUFFER }, async (options) => {
       const forbidden = new SaferLayerError('Enterprise only', 403, undefined, 'ENTERPRISE_ONLY');

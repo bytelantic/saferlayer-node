@@ -33,7 +33,7 @@ interface FileStatus {
   /** The file as named on the command line, to show to the user */
   label: string;
   status: WatermarkJobStatus | 'pending';
-  /** The last status the API reported for the file's job */
+  /** The last status the API reported for the file's job, not the SDK's own 'downloading' */
   apiStatus?: WatermarkJobStatus;
   watermarkId?: string;
   pages?: WatermarkPageProgress;
@@ -41,7 +41,7 @@ interface FileStatus {
   outputPath?: string;
   /** The output name first tried; outputPath differs when that write failed */
   firstOutputPath?: string;
-  /** When the output was first to be written: the job had just completed */
+  /** When the job was first seen completed, within one poll of the API's own time */
   completedAt?: number;
 }
 
@@ -227,8 +227,6 @@ export const watermarkCommand = new Command('watermark')
       // Write a file's output under its next free output name
       const writeOutput = async (index: number, result: WatermarkResult | PdfWatermarkResult) => {
         const entry = fileStatuses[index];
-        // The first call comes from onComplete, as soon as the job completed
-        entry.completedAt ??= Date.now();
         const baseName = basename(entry.file, extname(entry.file));
         const outputPath = await claimOutputPath(
           outputDir,
@@ -261,7 +259,12 @@ export const watermarkCommand = new Command('watermark')
           onStatusChange: (id, status, index) => {
             const entry = fileStatuses[index];
             entry.watermarkId = id;
-            entry.apiStatus = status.status;
+            if (status.status !== 'downloading') {
+              entry.apiStatus = status.status;
+            }
+            if (status.status === 'completed') {
+              entry.completedAt ??= Date.now();
+            }
             if (status.pages) {
               entry.pages = status.pages;
             }
@@ -351,16 +354,21 @@ export const watermarkCommand = new Command('watermark')
           const id = failure.watermarkId ? ` (${failure.watermarkId})` : '';
           console.error(pc.red(`  ✗ ${label}${id}: ${describeFailure(failure.error)}`));
           const rewriteError = rewriteErrors.get(failure.index);
+          // The SDK reports 'completed' before it downloads, so a job with
+          // an output, or whose download failed, has completedAt set.
+          const downloadHint = () =>
+            `Download it before ${clockTime(completedAt! + OUTPUT_RETENTION_MS)}, 1 hour after it completed, ` +
+            `with GET /api/watermarks/${failure.watermarkId}/download and your X-Api-Key header`;
           if (rewriteError !== undefined) {
-            // writeOutput sets completedAt before anything in it can fail
             console.error(pc.red(
-              `    Its output is billed, and writing it again failed too (${rewriteError.message}). ` +
-              `Download it before ${clockTime(completedAt! + OUTPUT_RETENTION_MS)}, 1 hour after it completed, ` +
-              `with GET /api/watermarks/${failure.watermarkId}/download and your X-Api-Key header`
+              `    Its output is billed, and writing it again failed too (${rewriteError.message}). ${downloadHint()}`
             ));
+          } else if (failure.watermarkId !== undefined && failure.result === undefined && completedAt !== undefined) {
+            // The job completed, and is billed, but its download failed.
+            console.error(pc.red(`    It completed and is billed, but downloading it failed. ${downloadHint()}`));
           } else if (failure.watermarkId !== undefined && failure.result === undefined && apiStatus !== 'failed') {
-            // Accepted, and not failed by the API: a timeout or an error
-            // while polling or downloading. The job may still complete.
+            // Accepted, not failed by the API and not seen completed: a
+            // timeout or an error while polling. The job may still complete.
             console.error(pc.red(
               `    The API accepted it, and it may still complete and be billed: check ` +
               `GET /api/watermarks/${failure.watermarkId} before running it again`

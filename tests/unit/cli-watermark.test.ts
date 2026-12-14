@@ -280,7 +280,8 @@ describe('CLI Watermark Command', () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(new Date(2026, 0, 1, 13, 3));
 
-      // Like the SDK: an output whose onComplete threw is kept on its failure
+      // Like the SDK: 'completed' is reported before the download, and an
+      // output whose onComplete threw is kept on its failure
       const output: WatermarkResult = {
         fileType: 'image',
         watermarkId: 'wm_1',
@@ -288,6 +289,10 @@ describe('CLI Watermark Command', () => {
         metadata: { originalSize: { width: 1, height: 1 }, watermarkedSize: { width: 1, height: 1 }, processingTime: 1 },
       };
       const mockCreate = vi.fn(async (options: WatermarkOptions) => {
+        options.onStatusChange?.('wm_1', { success: true, watermarkId: 'wm_1', status: 'completed', fileType: 'image' }, 0);
+        // The download takes a while: the deadline counts from completion
+        vi.setSystemTime(new Date(2026, 0, 1, 13, 5));
+        options.onStatusChange?.('wm_1', { success: true, watermarkId: 'wm_1', status: 'downloading', fileType: 'image' }, 0);
         try {
           await options.onComplete?.('wm_1', output, 0);
         } catch (error) {
