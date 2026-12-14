@@ -424,8 +424,7 @@ describe('SaferLayerClient', () => {
       const response = await client.request<Response>('GET', '/slow', { parseJson: false });
 
       const body = Buffer.from(await response.arrayBuffer());
-      expect(body).toHaveLength(10 * 1024);
-      expect(body[9 * 1024]).toBe(9);
+      expect(body).toEqual(Buffer.concat(Array.from({ length: 10 }, (_, i) => Buffer.alloc(1024, i))));
     });
 
     it('times out a body that stops arriving', async () => {

@@ -289,8 +289,19 @@ async function exchange(
       }
     }
 
-    const body = Buffer.concat(chunks);
-    return new Response(body.byteLength > 0 ? body : null, {
+    // Pass the chunks on as they are. Joining them here, and again when the
+    // caller reads the body, would hold one more copy of every download.
+    const body = chunks.length > 0
+      ? new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of chunks) {
+              controller.enqueue(chunk);
+            }
+            controller.close();
+          },
+        })
+      : null;
+    return new Response(body, {
       status: response.status,
       statusText: response.statusText,
       headers: response.headers,
