@@ -80,7 +80,9 @@ export class SaferLayerClient {
    * A 409 with code `IDEMPOTENCY_IN_PROGRESS` means the server is still
    * submitting an earlier attempt that carried the same Idempotency-Key.
    * That is not a failure, so it is retried after its Retry-After without
-   * using up `maxRetries`, for at most `timeout` milliseconds.
+   * using up `maxRetries`, for at most `timeout` milliseconds. Past that,
+   * it throws a `TimeoutError`, whose `cause` is the 409, since that
+   * earlier attempt may still create a job.
    */
   async request<T = unknown>(
     method: string,
@@ -147,6 +149,13 @@ export class SaferLayerClient {
             await sleep(retryAfter ? retryAfter * 1000 : this.retryDelay);
             continue;
           }
+          // Not the 409 itself: a 4xx says the API refused the request,
+          // but the earlier attempt may still create, and bill, a job.
+          throw new TimeoutError(
+            `An earlier attempt with this Idempotency-Key was still being submitted after ${timeout}ms; it may still create (and bill) a job`,
+            timeout,
+            errorFromResponse(response, errorBody, retryAfter)
+          );
         }
 
         // Not retryable or out of retries - throw appropriate error

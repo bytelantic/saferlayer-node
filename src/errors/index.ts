@@ -135,8 +135,8 @@ export class TimeoutError extends SaferLayerError {
   /** Timeout duration in milliseconds */
   readonly timeoutMs: number;
 
-  constructor(message: string = 'Request timed out', timeoutMs: number) {
-    super(message);
+  constructor(message: string = 'Request timed out', timeoutMs: number, cause?: Error) {
+    super(message, undefined, cause);
     this.name = 'TimeoutError';
     this.timeoutMs = timeoutMs;
   }
@@ -165,9 +165,11 @@ export interface BatchFailure {
   /**
    * The watermark job ID, or undefined when no ID was received for the
    * input. If the upload got a 4xx answer (for example a 400, 402 or 413),
-   * no job exists and nothing was billed. If it ended in a timeout, a
-   * network failure, a 5xx or a cancellation, the API may still have
-   * created, and billed, a job.
+   * no job exists and nothing was billed. If it ended in a `TimeoutError`
+   * (which is also what an earlier attempt of the upload still being
+   * submitted when time ran out gives), a network failure, a 5xx, a
+   * cancellation, or a 2xx answer without a watermark ID, the API may still
+   * have created, and billed, a job.
    */
   watermarkId?: string;
   /** The underlying error reported for this input */

@@ -142,8 +142,10 @@ export interface WatermarkOptions<I extends WatermarkInput | PdfWatermarkInput =
   /**
    * Callback fired when an input fails before its watermark ID is received.
    * If the upload got a 4xx answer (for example a 400, 402 or 413), no job
-   * exists and nothing was billed. If it ended in a timeout, a network
-   * failure, a 5xx or a cancellation, the API may still have created, and
+   * exists and nothing was billed. If it ended in a `TimeoutError` (which is
+   * also what an earlier attempt of the upload still being submitted when
+   * time ran out gives), a network failure, a 5xx, a cancellation, or a 2xx
+   * answer without a watermark ID, the API may still have created, and
    * billed, a job. Inputs that fail after their ID arrived are reported to
    * `onError` instead.
    * @param error - The error that occurred

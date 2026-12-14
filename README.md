@@ -148,7 +148,8 @@ If `onComplete` throws, that input counts as failed, and its entry in `PartialFa
 
 `onSubmitError` means no watermark ID was received for the input.
 If the API answered the upload with a 4xx (such as a 400, 402 or 413), no job exists and nothing was billed.
-If the upload ended in a timeout, a network failure, a 5xx or a cancellation, the API may still have created, and billed, a job.
+If the upload ended in a `TimeoutError`, a network failure, a 5xx, a cancellation, or a 2xx answer without a watermark ID, the API may still have created, and billed, a job.
+That includes a retry of the upload that found an earlier attempt still being submitted when time ran out: it fails with a `TimeoutError`, not the API's 409.
 
 ### Partial Failures
 

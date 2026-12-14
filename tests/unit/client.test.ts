@@ -577,7 +577,9 @@ describe('SaferLayerClient', () => {
       }
     });
 
-    it('gives up on IDEMPOTENCY_IN_PROGRESS after the request timeout with the code attached', async () => {
+    // A 4xx would say the API refused the upload, while the attempt that
+    // holds the key may still create, and bill, a job.
+    it('gives up on IDEMPOTENCY_IN_PROGRESS after the request timeout with a TimeoutError', async () => {
       mockFetchResponse({
         ok: false,
         status: 409,
@@ -596,11 +598,17 @@ describe('SaferLayerClient', () => {
       const outcome = promise.catch((e: unknown) => e);
 
       await vi.advanceTimersByTimeAsync(5000);
-      const error = await outcome;
+      const error = await outcome as TimeoutError;
 
-      expect(error).toBeInstanceOf(SaferLayerError);
-      expect(error).not.toBeInstanceOf(NotReadyError);
-      expect(error).toMatchObject({ status: 409, code: 'IDEMPOTENCY_IN_PROGRESS' });
+      expect(error).toBeInstanceOf(TimeoutError);
+      expect(error.message).toBe(
+        'An earlier attempt with this Idempotency-Key was still being submitted after 3000ms; it may still create (and bill) a job'
+      );
+      expect(error.timeoutMs).toBe(3000);
+      expect(error.status).toBeUndefined();
+      expect(error.cause).toBeInstanceOf(SaferLayerError);
+      expect(error.cause).not.toBeInstanceOf(NotReadyError);
+      expect(error.cause).toMatchObject({ status: 409, code: 'IDEMPOTENCY_IN_PROGRESS' });
     });
 
     it('does not retry a 409 that is not IDEMPOTENCY_IN_PROGRESS', async () => {
