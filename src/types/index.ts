@@ -112,6 +112,12 @@ export interface WatermarkOptions<I extends WatermarkInput | PdfWatermarkInput =
   /**
    * Callback fired when a job's status changes. For a PDF, `status.pages`
    * reports how many pages are done.
+   * If it throws, polling goes on, since the job will still complete and
+   * be billed: its output is downloaded, then the input counts as failed
+   * with the first error it threw, as when `onComplete` throws. `onError`
+   * fires with that error instead of `onComplete`, and the downloaded result
+   * is kept on the input's entry in `PartialFailureError.failures`. If the
+   * job fails or times out anyway, the input fails with that error instead.
    * @param watermarkId - The watermark job ID
    * @param status - The current status
    * @param index - The index of the image in the input array
@@ -132,7 +138,7 @@ export interface WatermarkOptions<I extends WatermarkInput | PdfWatermarkInput =
   /**
    * Callback fired when a job the API accepted fails: processing failed,
    * it timed out, polling or the download hit a non-retryable error, or
-   * `onComplete` threw.
+   * `onComplete` or `onStatusChange` threw.
    * @param watermarkId - The watermark job ID
    * @param error - The error that occurred
    * @param index - The index of the image in the input array

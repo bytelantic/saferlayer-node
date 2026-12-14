@@ -406,6 +406,48 @@ describe('Watermarks.create() batch outcomes', () => {
       expect(kept.fileType === 'image' && Buffer.isBuffer(kept.image)).toBe(true);
     });
 
+    it('keeps polling and downloads when onStatusChange throws, then fails the input with its first error', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+      const onComplete = vi.fn();
+      const onError = vi.fn();
+      const polls: Record<string, Array<'processing' | 'completed'>> = {
+        wm_0: ['processing', 'completed'],
+        wm_1: ['processing', 'completed'],
+      };
+
+      const mockFetch = mockFetchRoutes(({ method, path, form }) => {
+        if (method === 'POST') return queued(form!.get('watermarkText') as string);
+        const id = watermarkIdOf(path)!;
+        return path.endsWith('/download') ? imageDownload() : status(id, polls[id].shift()!);
+      });
+
+      const error = await settleRejection(client.watermarks.create({
+        watermarks: inputs('wm_0', 'wm_1'),
+        onStatusChange: (id, { status: jobStatus }) => {
+          if (id === 'wm_1' && jobStatus !== 'queued') {
+            throw new Error(`socket closed while showing ${jobStatus}`);
+          }
+        },
+        onComplete,
+        onError,
+      })) as PartialFailureError;
+
+      expect(error.results.map(r => r.index)).toEqual([0]);
+      expect(error.failures).toHaveLength(1);
+      expect(error.failures[0]).toMatchObject({ index: 1, watermarkId: 'wm_1' });
+      expect(error.failures[0].error.message).toBe('socket closed while showing processing');
+      expect(onError).toHaveBeenCalledWith('wm_1', error.failures[0].error, 1);
+      expect(onComplete.mock.calls.map(([id]) => id)).toEqual(['wm_0']);
+
+      // Polling went on past the throw, and the billed output was downloaded and kept
+      expect(polls.wm_1).toHaveLength(0);
+      const paths = mockFetch.mock.calls.map(([url]) => new URL(url as string).pathname);
+      expect(paths).toContain('/api/watermarks/wm_1/download');
+      const kept = error.failures[0].result!;
+      expect(kept.watermarkId).toBe('wm_1');
+      expect(kept.fileType === 'image' && Buffer.isBuffer(kept.image)).toBe(true);
+    });
+
     it('reports the callback\'s own error when onError throws', async () => {
       const client = new SaferLayerClient({ apiKey: 'key' });
       const callbackBug = new Error('bug in onError');

@@ -145,6 +145,8 @@ const results = await client.watermarks.create({
 
 Every callback receives the index of the input in `watermarks`.
 If `onComplete` throws, that input counts as failed, and its entry in `PartialFailureError.failures` keeps the downloaded `result`, which is already billed.
+If `onStatusChange` throws, polling goes on and the output is still downloaded; the input then fails the same way, with the first error the callback threw, and `onComplete` is not called for it.
+If the job fails or times out anyway, the input fails with that error instead.
 
 `onSubmitError` means no watermark ID was received for the input.
 If the API answered the upload with a 4xx (such as a 400, 402 or 413), no job exists and nothing was billed.

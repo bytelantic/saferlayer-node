@@ -35,6 +35,8 @@ const MAX_CONCURRENCY = 20;
 type AnyInput = WatermarkInput | PdfWatermarkInput;
 type AnyResult = WatermarkResult | PdfWatermarkResult;
 type Callbacks = WatermarkOptions<AnyInput>;
+/** Passes a job's status on to `onStatusChange`; never throws. */
+type StatusReporter = (watermarkId: string, status: WatermarkStatus) => void;
 
 /** One input, validated and classified, as it runs through the batch. */
 interface Job {
@@ -166,19 +168,34 @@ export class Watermarks {
     let watermarkId: string | undefined;
     let downloaded: AnyResult | undefined;
 
+    // An onStatusChange that throws must not stop polling: the job will
+    // still complete and be billed. Its first error fails the input once
+    // the output is downloaded, so the output is kept on the failure.
+    let statusCallbackError: Error | undefined;
+    const reportStatus: StatusReporter = (id, status) => {
+      try {
+        callbacks.onStatusChange?.(id, status, index);
+      } catch (error) {
+        statusCallbackError ??= toError(error);
+      }
+    };
+
     try {
       const submittedId = await limit(() => this.submit(job, requestOptions));
       watermarkId = submittedId;
 
-      callbacks.onStatusChange?.(submittedId, {
+      reportStatus(submittedId, {
         success: true,
         watermarkId: submittedId,
         status: 'queued',
         fileType,
-      }, index);
+      });
 
-      const result = await this.waitForResult(submittedId, job, callbacks, limit, requestOptions);
+      const result = await this.waitForResult(submittedId, job, reportStatus, limit, requestOptions);
       downloaded = result;
+      if (statusCallbackError !== undefined) {
+        throw statusCallbackError;
+      }
       await callbacks.onComplete?.(submittedId, result, index);
       return result;
     } catch (error) {
@@ -224,11 +241,11 @@ export class Watermarks {
   private async waitForResult(
     watermarkId: string,
     job: Job,
-    callbacks: Callbacks,
+    reportStatus: StatusReporter,
     limit: LimitFunction,
     requestOptions?: RequestOptions
   ): Promise<AnyResult> {
-    const { index, timeout } = job;
+    const { timeout } = job;
     const startTime = Date.now();
 
     while (true) {
@@ -251,7 +268,7 @@ export class Watermarks {
         throw error;
       }
 
-      callbacks.onStatusChange?.(watermarkId, status, index);
+      reportStatus(watermarkId, status);
 
       if (status.status === 'failed') {
         throw processingError(watermarkId, status);
@@ -261,7 +278,7 @@ export class Watermarks {
         continue;
       }
 
-      callbacks.onStatusChange?.(watermarkId, { ...status, status: 'downloading' }, index);
+      reportStatus(watermarkId, { ...status, status: 'downloading' });
       try {
         return await limit(() => this.download(watermarkId, job.fileType, requestOptions));
       } catch (error) {
