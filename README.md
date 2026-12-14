@@ -364,7 +364,7 @@ After that, failures are per input and arrive in a `PartialFailureError` (see [P
 | `PayloadTooLargeError` | Over a limit (413): the request size, a PDF's page count, image dimensions, or a PDF page too complex to watermark (the message names the page). A request over the size limit is refused before it reaches the API, so its message names no limit |
 | `NotFoundError` | Unknown watermark, or its output expired (404) |
 | `ServiceUnavailableError` | Service overloaded (503) after all retries; `error.retryAfter` in seconds |
-| `TimeoutError` | The input did not finish in time; `error.timeoutMs` |
+| `TimeoutError` | The input did not finish in time; `error.timeoutMs`. If the API kept answering with an error until then, such as a 500, the message names the last one, which is also `error.cause` |
 | `MaxRetriesExceededError` | Network failures outlasted all retries; `error.attempts` |
 | `SaferLayerError` | Base class of all of the above; `error.status` is the HTTP status and `error.code` the API's error code, e.g. `ENTERPRISE_ONLY` on a 403 |
 

@@ -247,12 +247,18 @@ export class Watermarks {
   ): Promise<AnyResult> {
     const { timeout } = job;
     const startTime = Date.now();
+    // The error of the last request, while requests keep failing: a
+    // timeout then names what the server kept answering, such as a 500
+    // with its message, rather than only that time ran out.
+    let lastError: SaferLayerError | undefined;
 
     while (true) {
       if (Date.now() - startTime > timeout) {
+        const detail = lastError === undefined ? '' : `; last error: ${statusAndMessage(lastError)}`;
         throw new TimeoutError(
-          `Timed out after ${timeout}ms waiting for watermark ${watermarkId}`,
-          timeout
+          `Timed out after ${timeout}ms waiting for watermark ${watermarkId}${detail}`,
+          timeout,
+          lastError
         );
       }
 
@@ -263,10 +269,12 @@ export class Watermarks {
         status = await limit(() => this.getStatus(watermarkId, requestOptions));
       } catch (error) {
         if (isTransient(error)) {
+          lastError = error;
           continue;
         }
         throw error;
       }
+      lastError = undefined;
 
       reportStatus(watermarkId, status);
 
@@ -283,6 +291,7 @@ export class Watermarks {
         return await limit(() => this.download(watermarkId, job.fileType, requestOptions));
       } catch (error) {
         if (isTransient(error)) {
+          lastError = error;
           continue;
         }
         throw error;
@@ -454,11 +463,16 @@ export class Watermarks {
  * 404 of an expired output or the 401 of a revoked key, a cancellation, a
  * malformed response - fails the input rather than polling until timeout.
  */
-function isTransient(error: unknown): boolean {
+function isTransient(error: unknown): error is SaferLayerError {
   if (error instanceof MaxRetriesExceededError || error instanceof TimeoutError) {
     return true;
   }
   return error instanceof SaferLayerError && error.status !== undefined && error.status >= 500;
+}
+
+/** An error as `500 Internal error`, or its message alone when it has no HTTP status. */
+function statusAndMessage(error: SaferLayerError): string {
+  return error.status === undefined ? error.message : `${error.status} ${error.message}`;
 }
 
 /**

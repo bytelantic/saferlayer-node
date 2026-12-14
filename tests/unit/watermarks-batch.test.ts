@@ -253,6 +253,35 @@ describe('Watermarks.create() batch outcomes', () => {
       expect(onError).toHaveBeenCalledWith('wm_slow', expect.any(TimeoutError), 1);
     });
 
+    it('names the error the server kept answering when an input times out', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key', maxRetries: 0 });
+      const internalError = errorResponse(500, { error: 'Internal error: watermark job completed without a result' });
+      let slowPolls = 0;
+
+      mockFetchRoutes(({ method, path, form }) => {
+        if (method === 'POST') return queued(form!.get('watermarkText') as string);
+        const id = watermarkIdOf(path)!;
+        if (id === 'wm_broken') return internalError;
+        // A 500 the next poll recovers from is not why this one timed out
+        return slowPolls++ === 0 ? internalError : status(id, 'processing');
+      });
+
+      const error = await settleRejection(client.watermarks.create(
+        { watermarks: inputs('wm_broken', 'wm_slow') },
+        { timeout: 10_000 }
+      )) as PartialFailureError;
+
+      const [broken, slow] = error.failures.map(f => f.error as TimeoutError);
+      expect(broken).toBeInstanceOf(TimeoutError);
+      expect(broken.message).toBe(
+        'Timed out after 10000ms waiting for watermark wm_broken; last error: 500 Internal error: watermark job completed without a result'
+      );
+      expect(broken.cause).toMatchObject({ status: 500, message: 'Internal error: watermark job completed without a result' });
+      expect(slow).toBeInstanceOf(TimeoutError);
+      expect(slow.message).toBe('Timed out after 10000ms waiting for watermark wm_slow');
+      expect(slow.cause).toBeUndefined();
+    });
+
     it('reports a failed job with its API error and status code', async () => {
       const client = new SaferLayerClient({ apiKey: 'key' });
 
