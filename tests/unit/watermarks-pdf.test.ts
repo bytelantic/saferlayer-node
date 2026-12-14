@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } 
 import { SaferLayerClient } from '../../src/client.js';
 import {
   PartialFailureError,
-  SaferLayerError,
+  PayloadTooLargeError,
   TimeoutError,
   ValidationError,
 } from '../../src/errors/index.js';
@@ -404,7 +404,7 @@ describe('Watermarks.create() with PDFs', () => {
         watermarks: [{ pdf: TWO_PAGE_PDF_BUFFER, text: 'pdf_0' }],
       })) as PartialFailureError;
 
-      expect(error.failures[0].error).toBeInstanceOf(SaferLayerError);
+      expect(error.failures[0].error).toBeInstanceOf(PayloadTooLargeError);
       expect(error.failures[0].error).toMatchObject({
         message: 'Page 3: Page is too complex to watermark',
         status: 413,

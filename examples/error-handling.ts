@@ -32,7 +32,10 @@ function explain(error: Error): string {
     return `Needs ${error.required} watermark(s), ${error.trialQuota} left`;
   }
   if (error instanceof PayloadTooLargeError) {
-    // Over a size, page or complexity limit (413); the message names it
+    // Over a limit (413), at upload or while processing: a PDF's page count,
+    // image dimensions, a page too complex to watermark. The message names
+    // the limit, except for a request over the size limit, which the proxy
+    // in front of the API refuses without details.
     return `Too large: ${error.message}`;
   }
   if (error instanceof ServiceUnavailableError) {

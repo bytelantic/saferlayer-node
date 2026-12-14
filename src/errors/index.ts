@@ -86,8 +86,11 @@ export class QuotaExceededError extends SaferLayerError {
 }
 
 /**
- * Error thrown when the upload exceeds a limit (413): file size, PDF page
- * count, image dimensions or complexity. The message names the limit.
+ * Error for an input over a limit (413). At submission: the request body
+ * size, or a PDF's page count or structure. During processing: image
+ * dimensions, or a PDF page too complex to watermark. The API's message
+ * names the limit, except for a body over the size limit, which a proxy in
+ * front of the API refuses before the API sees it, without details.
  */
 export class PayloadTooLargeError extends SaferLayerError {
   constructor(message: string) {
@@ -160,9 +163,11 @@ export interface BatchFailure {
   /** Index of the input in the original `watermarks` array passed to `create()` */
   index: number;
   /**
-   * The watermark job ID, or undefined when the API rejected the input at
-   * submission (for example a 402, 413 or 400): no job exists for it and it
-   * was not billed.
+   * The watermark job ID, or undefined when no ID was received for the
+   * input. If the upload got a 4xx answer (for example a 400, 402 or 413),
+   * no job exists and nothing was billed. If it ended in a timeout, a
+   * network failure, a 5xx or a cancellation, the API may still have
+   * created, and billed, a job.
    */
   watermarkId?: string;
   /** The underlying error reported for this input */
@@ -206,7 +211,7 @@ export class PartialFailureError extends SaferLayerError {
     const sortedResults = [...results].sort((a, b) => a.index - b.index);
     const total = sortedFailures.length + sortedResults.length;
     const summary = sortedFailures
-      .map(f => `index ${f.index} (${f.watermarkId ?? 'not submitted'}): ${f.error.message}`)
+      .map(f => `index ${f.index} (${f.watermarkId ?? 'no watermark ID'}): ${f.error.message}`)
       .join('; ');
     super(`${sortedFailures.length} of ${total} watermark input(s) failed - ${summary}`);
     this.name = 'PartialFailureError';
@@ -277,7 +282,11 @@ export function errorFromResponse(
       }
       break;
     case 413:
-      return new PayloadTooLargeError(message);
+      // Without a JSON body, the 413 came from the proxy in front of the
+      // API, whose status text names no limit.
+      return new PayloadTooLargeError(
+        body === undefined ? 'The upload is over the size limit the API accepts' : message
+      );
     case 503:
       return new ServiceUnavailableError(message, retryAfter ?? 30);
   }

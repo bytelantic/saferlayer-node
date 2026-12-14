@@ -184,7 +184,7 @@ describe('Error Classes', () => {
       expect(error.failures.map(f => f.index)).toEqual([1, 3]);
       expect(error.results.map(r => r.index)).toEqual([0, 2]);
       expect(error.message).toBe(
-        '2 of 4 watermark input(s) failed - index 1 (not submitted): Trial quota exceeded; ' +
+        '2 of 4 watermark input(s) failed - index 1 (no watermark ID): Trial quota exceeded; ' +
         'index 3 (wm_3): Processing failed'
       );
     });
@@ -393,6 +393,21 @@ describe('parseErrorResponse', () => {
 
     expect(error).toBeInstanceOf(PayloadTooLargeError);
     expect((error as Error).message).toBe('File exceeds the 50 MB limit');
+  });
+
+  // The proxy in front of the API refuses an oversized body with an HTML
+  // page, whose status text would name no limit.
+  it('says the upload is too large when a 413 has no JSON body', async () => {
+    const response = new Response('<html><body>413 Request Entity Too Large</body></html>', {
+      status: 413,
+      statusText: 'Request Entity Too Large',
+      headers: { 'Content-Type': 'text/html' },
+    });
+
+    const error = await parseErrorResponse(response).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(PayloadTooLargeError);
+    expect((error as Error).message).toBe('The upload is over the size limit the API accepts');
   });
 
   it('does not report a 409 IDEMPOTENCY_IN_PROGRESS as a NotReadyError', async () => {

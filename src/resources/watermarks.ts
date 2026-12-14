@@ -20,6 +20,7 @@ import {
   SaferLayerError,
   MaxRetriesExceededError,
   PartialFailureError,
+  PayloadTooLargeError,
 } from '../errors/index.js';
 import type { BatchFailure, BatchSuccess } from '../errors/index.js';
 import type { SaferLayerClient } from '../client.js';
@@ -97,9 +98,9 @@ export class Watermarks {
     const jobs = options.watermarks.map((input, index) =>
       this.toJob(input, index, requestOptions?.timeout)
     );
-    await Promise.all(jobs.map(job => this.checkContent(job)));
-
+    // The same limit bounds the files open at once while checking them
     const limit = pLimit(MAX_CONCURRENCY);
+    await Promise.all(jobs.map(job => limit(() => this.checkContent(job))));
 
     // Each input is submitted, polled and downloaded on its own, so one
     // rejected or failed input never discards the others, which the API
@@ -437,7 +438,12 @@ function isTransient(error: unknown): boolean {
 }
 
 /**
- * The error a failed job reports. For a PDF, it names the failing page.
+ * The error a failed job reports, of the same class as a submission that
+ * the API refused with that status: limits the API only finds while
+ * processing (image dimensions, a PDF page's complexity) are a
+ * `PayloadTooLargeError` too, and an input it only then finds invalid (an
+ * unsupported image format) a `ValidationError`. For a PDF, the message
+ * names the failing page.
  */
 function processingError(watermarkId: string, status: WatermarkStatus): SaferLayerError {
   if (!status.error) {
@@ -446,10 +452,15 @@ function processingError(watermarkId: string, status: WatermarkStatus): SaferLay
     );
   }
   const { message, statusCode, page } = status.error;
-  return new SaferLayerError(
-    page === undefined ? message : `Page ${page}: ${message}`,
-    statusCode
-  );
+  const text = page === undefined ? message : `Page ${page}: ${message}`;
+  switch (statusCode) {
+    case 400:
+      return new ValidationError(text);
+    case 413:
+      return new PayloadTooLargeError(text);
+    default:
+      return new SaferLayerError(text, statusCode);
+  }
 }
 
 /**

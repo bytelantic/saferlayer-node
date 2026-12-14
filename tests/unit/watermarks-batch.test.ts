@@ -6,8 +6,8 @@ import {
   PartialFailureError,
   PayloadTooLargeError,
   QuotaExceededError,
-  SaferLayerError,
   TimeoutError,
+  ValidationError,
 } from '../../src/errors/index.js';
 import { restoreFetch } from '../helpers/mock-fetch.js';
 import {
@@ -81,7 +81,7 @@ describe('Watermarks.create() batch outcomes', () => {
       expect(partial.failures[0].watermarkId).toBeUndefined();
       expect(partial.failures[0].error).toBeInstanceOf(QuotaExceededError);
       expect(partial.message).toBe(
-        '1 of 3 watermark input(s) failed - index 1 (not submitted): Trial quota exceeded'
+        '1 of 3 watermark input(s) failed - index 1 (no watermark ID): Trial quota exceeded'
       );
 
       expect(onSubmitError).toHaveBeenCalledTimes(1);
@@ -264,8 +264,23 @@ describe('Watermarks.create() batch outcomes', () => {
         watermarks: inputs('wm_0'),
       })) as PartialFailureError;
 
-      expect(error.failures[0].error).toBeInstanceOf(SaferLayerError);
+      expect(error.failures[0].error).toBeInstanceOf(PayloadTooLargeError);
       expect(error.failures[0].error).toMatchObject({ message: 'Image is too complex', status: 413 });
+    });
+
+    it('reports a job the API found invalid while processing as a ValidationError', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key' });
+
+      mockFetchRoutes(({ method }) => method === 'POST'
+        ? queued('wm_0')
+        : status('wm_0', 'failed', { error: { message: 'Invalid image format', statusCode: 400 } }));
+
+      const error = await settleRejection(client.watermarks.create({
+        watermarks: inputs('wm_0'),
+      })) as PartialFailureError;
+
+      expect(error.failures[0].error).toBeInstanceOf(ValidationError);
+      expect(error.failures[0].error).toMatchObject({ message: 'Invalid image format', status: 400 });
     });
 
     it('fails loudly when a failed job comes without error details', async () => {

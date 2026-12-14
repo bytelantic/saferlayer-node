@@ -34,8 +34,10 @@ export interface WatermarkMetadata {
 }
 
 /**
- * Metadata returned after watermarking a PDF. The sizes are those the API
- * reports for the document's pages.
+ * Metadata returned after watermarking a PDF. `originalSize` and
+ * `watermarkedSize` are those of page 1, since pages can differ in size;
+ * `processingTime` covers the whole document, from when its pages were
+ * queued to the assembled PDF.
  */
 export interface PdfWatermarkMetadata extends WatermarkMetadata {
   /** Number of pages watermarked; each page uses one watermark */
@@ -137,9 +139,12 @@ export interface WatermarkOptions<I extends WatermarkInput | PdfWatermarkInput =
   onError?: (watermarkId: string, error: Error, index: number) => void;
 
   /**
-   * Callback fired when the API rejects an input at submission (for example
-   * a 402, 413 or 400), so no watermark job exists for it. Inputs that were
-   * accepted and then failed are reported to `onError` instead.
+   * Callback fired when an input fails before its watermark ID is received.
+   * If the upload got a 4xx answer (for example a 400, 402 or 413), no job
+   * exists and nothing was billed. If it ended in a timeout, a network
+   * failure, a 5xx or a cancellation, the API may still have created, and
+   * billed, a job. Inputs that fail after their ID arrived are reported to
+   * `onError` instead.
    * @param error - The error that occurred
    * @param index - The index of the input in the input array
    */
