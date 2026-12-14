@@ -197,7 +197,7 @@ console.log(health.data.timestamp);         // '2024-01-15T12:00:00.000Z'
 |---|---|
 | Image | 30 MB |
 | PDF | 50 MB and 50 pages, not encrypted |
-| Image dimensions | 250 megapixels (62.5 for WEBP), checked while processing |
+| Image dimensions | 200 megapixels (125 for a progressive or multi-scan JPEG, 50 for WEBP; a GIF's frames count together), checked while processing. An image inside a PDF: 100 megapixels |
 | Watermark text | 100 characters |
 
 1 watermark = 1 image or 1 PDF page.
@@ -262,7 +262,10 @@ Other languages can call the API directly.
 Every request sends the API key in the `X-Api-Key` header.
 This watermarks a PDF with `curl` and `jq`:
 
+Save it as `watermark-pdf.sh` and run it with `bash watermark-pdf.sh`: it exits on the first error, which would also close a terminal it was pasted into.
+
 ```bash
+#!/usr/bin/env bash
 set -euo pipefail
 API=https://api.saferlayer.com
 
