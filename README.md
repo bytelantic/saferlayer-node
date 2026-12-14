@@ -450,6 +450,15 @@ try {
 - **A batch with some failures rejects.**
   In 1.x, a batch whose jobs partly failed during processing resolved with the successful results, and reported the failures only through `onError`.
   Now it rejects, and the successful results are in `error.results`, tagged with their input index, already downloaded and billed.
+- **A callback that throws fails its input.**
+  In 1.x, an error thrown by `onComplete` was ignored and the result still returned, and one thrown by `onStatusChange` while polling was ignored and the job polled again.
+  Now the input still runs to its end, then fails with that error, which `onError` receives (see [Callbacks](#callbacks)).
+  Its downloaded result, already billed, is in `error.failures[i].result`, not in `error.results`.
+- **The per-call `timeout` bounds each input, not the whole batch.**
+  In 1.x it was one deadline for polling the whole batch, counted once every upload was done, and `create()` itself rejected with a `TimeoutError`.
+  Now each input has its own deadline, counted from its own upload, so a batch can run longer than `timeout` in all.
+  An input that runs out of time fails on its own, with a `TimeoutError` in `error.failures`, while the others finish.
+  Without a `timeout`, each image gets 5 minutes and each PDF 15, where 1.x gave the whole batch 5 minutes.
 - **`ValidationError` from `create()` itself still means nothing was uploaded.**
   Inside `failures`, a `ValidationError` or `PayloadTooLargeError` is an input the API refused, at upload or while processing.
 - **The new `onSubmitError` callback** reports inputs that failed before a watermark ID came back; `onError` still reports jobs the API accepted.
@@ -458,6 +467,9 @@ try {
   Type the inputs as `WatermarkInput[]` to get `WatermarkResult[]` back, or narrow each result by `result.fileType`.
 - **The CLI exits with code 1 when any file fails**, after writing every file that succeeded.
   In 1.x it exited with 0 if at least one file succeeded.
+- **The CLI's summary changed.**
+  It reads `✓ Completed N file(s)` (1.x: `image(s)`, even when some failed), or `✗ F of N file(s) failed`, and adds a `Watermarks used` line.
+  Each failed file is also listed with its reason on stderr; in 1.x a file that failed while others succeeded showed only in its status line on stdout.
 - **Node.js 20 or higher** is required.
 
 ## Filters
