@@ -186,7 +186,7 @@ describe('CLI E2E Tests', () => {
       });
 
       expect(result.exitCode).toBe(0);
-      expect(result.stdout).toContain('Completed 2 image');
+      expect(result.stdout).toContain('Completed 2 file(s)');
     });
 
     it('supports --skip-filters option', async () => {

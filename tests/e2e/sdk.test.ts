@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { SaferLayerClient } from '../../src/client.js';
-import { AuthenticationError, ValidationError } from '../../src/errors/index.js';
+import { AuthenticationError, PartialFailureError, ValidationError } from '../../src/errors/index.js';
 import { getTestImageBuffer, isValidPng } from '../helpers/test-image.js';
 
 /**
@@ -175,14 +175,15 @@ describe('SDK E2E Tests', () => {
   });
 
   describe('Error Cases', () => {
-    it('throws AuthenticationError with invalid API key', async () => {
+    it('reports an AuthenticationError for the input with an invalid API key', async () => {
       const badClient = new SaferLayerClient({ apiKey: 'invalid_key' });
 
-      await expect(
-        badClient.watermarks.create({
-          watermarks: [{ image: testImage, text: 'Auth Test' }],
-        })
-      ).rejects.toThrow(AuthenticationError);
+      const error = await badClient.watermarks.create({
+        watermarks: [{ image: testImage, text: 'Auth Test' }],
+      }).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(PartialFailureError);
+      expect((error as PartialFailureError).failures[0].error).toBeInstanceOf(AuthenticationError);
     });
 
     it('throws ValidationError when text is missing', async () => {
