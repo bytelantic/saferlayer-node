@@ -198,7 +198,7 @@ console.log(health.data.timestamp);         // '2024-01-15T12:00:00.000Z'
 |---|---|
 | Image | 30 MB |
 | PDF | 50 MB and 50 pages, not encrypted |
-| Image dimensions | 200 megapixels (125 for a progressive or multi-scan JPEG, 50 for WEBP; a GIF's frames count together), checked while processing. An image inside a PDF: 100 megapixels |
+| Image dimensions | 200 megapixels (125 for a progressive or multi-scan JPEG, 50 for WEBP; a GIF's frames count together), checked while processing. An image inside a PDF: 100 megapixels at 8 bits per component; a 16-bit colour image that large can run out of memory, and its page then fails with `PayloadTooLargeError` |
 | Watermark text | 100 characters |
 
 1 watermark = 1 image or 1 PDF page.
