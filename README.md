@@ -240,7 +240,8 @@ saferlayer watermark id-front.jpg contract.pdf -t "Submitted by Jane Doe for ACM
 ```
 
 PDFs are detected by content, so a scan saved as `.jpg` is still treated as a PDF.
-While PDFs process, the status line shows their pages, e.g. `contract.pdf processing 12/50 pages`.
+On a terminal, each file has a live status line, and while PDFs process it shows their pages, e.g. `contract.pdf processing 12/50 pages`.
+When the output is not a terminal (a pipe, a file, a CI log), each file gets one plain line when it finishes, e.g. `✓ contract.pdf (<watermark ID>) done → /home/me/out/contract_watermarked.pdf`.
 The summary reports the watermarks used, e.g. `Watermarks used: 51 (50 PDF pages + 1 image)`.
 
 If some files fail, the others are still written, each failure is listed with its reason, and the command exits with code 1.

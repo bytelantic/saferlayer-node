@@ -90,6 +90,29 @@ describe('CLI watermark command with PDFs', () => {
     return results;
   }
 
+  /** The SDK when a write in onComplete fails: it keeps that output on the input's failure. */
+  async function failWhereWriteFails(options: CreateOptions): Promise<AnyResult[]> {
+    const results: BatchSuccess[] = [];
+    const failures: BatchFailure[] = [];
+    for (const [index, input] of options.watermarks.entries()) {
+      const result = resultFor(input, index, 50);
+      try {
+        await options.onComplete?.(result.watermarkId, result, index);
+        results.push({ index, result });
+      } catch (error) {
+        options.onError?.(result.watermarkId, error as Error, index);
+        failures.push({ index, watermarkId: result.watermarkId, error: error as Error, result });
+      }
+    }
+    throw new PartialFailureError(failures, results);
+  }
+
+  /** Whether stdout is a terminal, which decides between the live block and plain lines. */
+  function setStdoutIsTTY(isTTY: boolean | undefined): void {
+    Object.defineProperty(process.stdout, 'isTTY', { value: isTTY, configurable: true, writable: true });
+  }
+  const stdoutIsTTY = process.stdout.isTTY;
+
   const logged = () => mockConsoleLog.mock.calls.map(args => stripAnsi(args.join(' '))).join('\n');
   const errored = () => mockConsoleError.mock.calls.map(args => stripAnsi(args.join(' '))).join('\n');
 
@@ -100,6 +123,8 @@ describe('CLI watermark command with PDFs', () => {
     create = vi.fn();
     vi.mocked(SaferLayerClient).mockImplementation(() => ({ watermarks: { create } }) as never);
     logUpdate.mockClear();
+    // On a terminal unless a test says otherwise, so status lines are live frames
+    setStdoutIsTTY(true);
 
     mockExit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
     mockConsoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -107,6 +132,7 @@ describe('CLI watermark command with PDFs', () => {
   });
 
   afterEach(async () => {
+    setStdoutIsTTY(stdoutIsTTY);
     mockExit.mockRestore();
     mockConsoleError.mockRestore();
     mockConsoleLog.mockRestore();
@@ -263,21 +289,7 @@ describe('CLI watermark command with PDFs', () => {
 
     await run(
       { 'contract.pdf': TWO_PAGE_PDF_BUFFER, 'id.png': MINIMAL_PNG_BUFFER },
-      async (options) => {
-        const results: BatchSuccess[] = [];
-        const failures: BatchFailure[] = [];
-        for (const [index, input] of options.watermarks.entries()) {
-          const result = resultFor(input, index, 50);
-          try {
-            await options.onComplete?.(result.watermarkId, result, index);
-            results.push({ index, result });
-          } catch (error) {
-            options.onError?.(result.watermarkId, error as Error, index);
-            failures.push({ index, watermarkId: result.watermarkId, error: error as Error, result });
-          }
-        }
-        throw new PartialFailureError(failures, results);
-      }
+      failWhereWriteFails
     );
 
     expect(await readFile(join(outputDir, 'contract_watermarked_1.pdf'))).toEqual(WATERMARKED_PDF);
@@ -296,6 +308,28 @@ describe('CLI watermark command with PDFs', () => {
 
     const lastFrame = stripAnsi(String(logUpdate.mock.calls.at(-1)![0]));
     expect(lastFrame).toContain(`contract.pdf done → ${join(outputDir, 'contract_watermarked_1.pdf')}`);
+  });
+
+  // log-update would hard-wrap at 80 columns and write cursor codes into a
+  // pipe or CI log, splitting the output path a script reads.
+  it('prints each finished file on one plain line when stdout is not a terminal', async () => {
+    setStdoutIsTTY(undefined);
+    const longName = `${'quarterly-board-minutes-'.repeat(4)}final.pdf`;
+    await mkdir(join(outputDir, `${longName.slice(0, -4)}_watermarked.pdf`), { recursive: true });
+
+    await run({ [longName]: TWO_PAGE_PDF_BUFFER, 'id.png': MINIMAL_PNG_BUFFER }, failWhereWriteFails);
+
+    expect(logUpdate).not.toHaveBeenCalled();
+    const lines = mockConsoleLog.mock.calls.map(args => stripAnsi(args.join(' ')));
+    expect(lines[0]).toBe('Processing 2 file(s)...');
+    // The failed first write, then the retry that succeeded, each once
+    const pdfLines = lines.filter(line => line.includes(longName));
+    expect(pdfLines).toHaveLength(2);
+    expect(pdfLines[0]).toMatch(new RegExp(`^  ✗ ${join(scratch.dir, longName)} EISDIR`));
+    expect(pdfLines[1]).toBe(
+      `  ✓ ${join(scratch.dir, longName)} done → ${join(outputDir, `${longName.slice(0, -4)}_watermarked_1.pdf`)}`
+    );
+    expect(lines.filter(line => line.includes(`done → ${join(outputDir, 'id_watermarked.png')}`))).toHaveLength(1);
   });
 
   it('says that an accepted file which timed out may still complete and be billed', async () => {

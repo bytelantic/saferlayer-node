@@ -103,28 +103,33 @@ function pagesPart(pages: WatermarkPageProgress | undefined): string {
 }
 
 /**
+ * Render one file's status line
+ */
+function renderLine(s: FileStatus): string {
+  const fileName = s.label;
+  const idPart = s.watermarkId ? pc.dim(` (${s.watermarkId})`) : '';
+
+  switch (s.status) {
+    case 'pending':
+      return `  ${pc.dim('○')} ${fileName}${idPart} ${pc.dim('pending')}`;
+    case 'queued':
+      return `  ${pc.blue('○')} ${fileName}${idPart} ${pc.blue('queued')}`;
+    case 'processing':
+      return `  ${pc.yellow('◐')} ${fileName}${idPart} ${pc.yellow(`processing${pagesPart(s.pages)}`)}`;
+    case 'downloading':
+      return `  ${pc.cyan('◐')} ${fileName}${idPart} ${pc.cyan('downloading')}`;
+    case 'completed':
+      return `  ${pc.green('✓')} ${fileName}${idPart} ${pc.green('done')} ${pc.dim('→')} ${s.outputPath}`;
+    case 'failed':
+      return `  ${pc.red('✗')} ${fileName}${idPart} ${pc.red(s.error ?? 'failed')}`;
+  }
+}
+
+/**
  * Render all file statuses as multi-line output
  */
 function renderStatus(statuses: FileStatus[], total: number): string {
-  const lines = statuses.map((s) => {
-    const fileName = s.label;
-    const idPart = s.watermarkId ? pc.dim(` (${s.watermarkId})`) : '';
-
-    switch (s.status) {
-      case 'pending':
-        return `  ${pc.dim('○')} ${fileName}${idPart} ${pc.dim('pending')}`;
-      case 'queued':
-        return `  ${pc.blue('○')} ${fileName}${idPart} ${pc.blue('queued')}`;
-      case 'processing':
-        return `  ${pc.yellow('◐')} ${fileName}${idPart} ${pc.yellow(`processing${pagesPart(s.pages)}`)}`;
-      case 'downloading':
-        return `  ${pc.cyan('◐')} ${fileName}${idPart} ${pc.cyan('downloading')}`;
-      case 'completed':
-        return `  ${pc.green('✓')} ${fileName}${idPart} ${pc.green('done')} ${pc.dim('→')} ${s.outputPath}`;
-      case 'failed':
-        return `  ${pc.red('✗')} ${fileName}${idPart} ${pc.red(s.error ?? 'failed')}`;
-    }
-  });
+  const lines = statuses.map(renderLine);
 
   const completed = statuses.filter(s => s.status === 'completed').length;
   const failed = statuses.filter(s => s.status === 'failed').length;
@@ -214,7 +219,25 @@ export const watermarkCommand = new Command('watermark')
           : { image: file, text: options.text, skipFilters }
       );
 
-      const render = () => logUpdate(renderStatus(fileStatuses, files.length));
+      // log-update redraws the block in place with cursor codes and hard-wraps
+      // it at the terminal's width, 80 columns when there is no terminal. In a
+      // pipe, a file or a CI log that garbles the output and splits long
+      // paths, so there each file's line is printed when it finishes, and
+      // again if that changes (a failed write that is retried).
+      const live = process.stdout.isTTY === true;
+      const printed = new Map<number, FileStatus['status']>();
+      const render = () => {
+        if (live) {
+          logUpdate(renderStatus(fileStatuses, files.length));
+          return;
+        }
+        fileStatuses.forEach((s, index) => {
+          if ((s.status === 'completed' || s.status === 'failed') && printed.get(index) !== s.status) {
+            printed.set(index, s.status);
+            console.log(renderLine(s));
+          }
+        });
+      };
       const markFailed = (index: number, error: Error) => {
         fileStatuses[index].status = 'failed';
         fileStatuses[index].error = describeFailure(error);
@@ -245,6 +268,9 @@ export const watermarkCommand = new Command('watermark')
       const startTime = Date.now();
 
       // Initial render
+      if (!live) {
+        console.log(pc.dim(`Processing ${files.length} file(s)...`));
+      }
       render();
 
       let results: Array<WatermarkResult | PdfWatermarkResult>;
