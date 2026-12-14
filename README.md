@@ -10,8 +10,10 @@ Apply secure watermarks to images and PDFs with a simple API.
 npm install @saferlayer/client
 ```
 
-Requires Node.js 18 or higher.
+Requires Node.js 20 or higher.
 The API is available to Enterprise accounts.
+
+Upgrading from 1.x? See [Migrating from 1.x](#migrating-from-1x).
 
 ## Quick Start
 
@@ -131,18 +133,22 @@ const results = await client.watermarks.create({
     console.log(`[${index}] ${id}: Done in ${result.metadata.processingTime}ms`);
   },
   onError: (id, error, index) => {
-    // An accepted job failed (processing, timeout, download)
+    // A job the API accepted failed (processing, timeout, download)
     console.log(`[${index}] ${id}: Failed: ${error.message}`);
   },
   onSubmitError: (error, index) => {
-    // The API rejected the upload (e.g. quota or size), so no job exists
-    console.log(`[${index}] Rejected: ${error.message}`);
+    // The upload failed before a watermark ID came back (see below)
+    console.log(`[${index}] Not accepted: ${error.message}`);
   },
 });
 ```
 
 Every callback receives the index of the input in `watermarks`.
 If `onComplete` throws, that input counts as failed.
+
+`onSubmitError` means no watermark ID was received for the input.
+If the API answered the upload with a 4xx (such as a 400, 402 or 413), no job exists and nothing was billed.
+If the upload ended in a timeout, a network failure, a 5xx or a cancellation, the API may still have created, and billed, a job.
 
 ### Partial Failures
 
@@ -161,7 +167,7 @@ try {
     // Finished (and billed) watermarks, by input index
   }
   for (const { index, watermarkId, error: cause } of error.failures) {
-    // watermarkId is undefined when the API rejected the upload itself
+    // watermarkId is undefined when no ID came back for the upload (see Callbacks)
     console.log(`Input ${index} failed: ${cause.message}`);
   }
 }
@@ -187,6 +193,7 @@ console.log(health.data.timestamp);         // '2024-01-15T12:00:00.000Z'
 |---|---|
 | Image | 30 MB |
 | PDF | 50 MB and 50 pages, not encrypted |
+| Image dimensions | 250 megapixels (62.5 for WEBP), checked while processing |
 | Watermark text | 100 characters |
 
 1 watermark = 1 image or 1 PDF page.
@@ -283,20 +290,23 @@ Both endpoints also take an optional `skipFilters` field (`isoline`, `bulge`, co
 
 The status response has `status` (`queued`, `processing`, `completed` or `failed`), `fileType`, and for PDFs `pages: { completed, total, failed }`.
 A failed job has `error: { message, statusCode, page? }`, where `page` is the 1-based page that failed.
+Limits found while processing fail the job this way: a `statusCode` of 413 for image dimensions or a PDF page too complex to watermark, 400 for an image the API cannot read.
 The download carries `X-Original-Width`, `X-Original-Height`, `X-Watermarked-Width`, `X-Watermarked-Height`, `X-Processing-Time` and, for PDFs, `X-Page-Count` headers.
+For a PDF, the sizes are those of page 1.
 
-Error responses are JSON with `success: false` and an `error` message:
+Error responses from the API are JSON with `success: false` and an `error` message.
+The one exception is a request body over the size limit (30 MB for an image, 55 MB for a PDF request): the proxy in front of the API refuses it with an HTML 413 page.
 
 | Status | Meaning |
 |---|---|
-| 400 | Invalid request (missing field, wrong file type, text too long) |
+| 400 | Invalid request (missing field, wrong file type, text too long, a PDF over 50 MB) |
 | 401 | Missing, invalid or expired API key |
 | 402 | `code: QUOTA_EXCEEDED`: not enough watermarks left; `trialQuota` is what remains, `required` what the file needs |
 | 403 | `code: ENTERPRISE_ONLY`: the key belongs to an account without API access |
 | 404 | Unknown watermark, or its output expired (1 hour after completion) |
 | 409 | On download: not ready yet. On submit: `code: IDEMPOTENCY_IN_PROGRESS`, retry after `Retry-After` |
 | 411 | The request has no `Content-Length` |
-| 413 | Too large: file size, page count, image dimensions or complexity; the message names the limit |
+| 413 | Too large: the request body (HTML, from the proxy), or a PDF's page count or structure; the message names the limit |
 | 503 | Queue full; retry after `Retry-After` seconds |
 
 ## Configuration
@@ -308,7 +318,9 @@ const client = new SaferLayer({
   // API key (required, unless SAFERLAYER_API_KEY is set)
   apiKey: 'sk_...',
 
-  // Request timeout in ms (default: 300000 / 5 minutes)
+  // Request timeout in ms (default: 300000 / 5 minutes): how long a request
+  // may wait for its response to start, and how long a download may go
+  // without receiving data. A large download that keeps arriving is not cut off.
   timeout: 300_000,
 
   // Max retries for 503/5xx errors (default: 3)
@@ -344,9 +356,9 @@ After that, failures are per input and arrive in a `PartialFailureError` (see [P
 | Error | When |
 |---|---|
 | `AuthenticationError` | Invalid or missing API key (401) |
-| `ValidationError` | Invalid input (400); `error.field` names the field when known |
+| `ValidationError` | Invalid input (400), including a PDF over 50 MB and an image the API cannot read; `error.field` names the field when known |
 | `QuotaExceededError` | Not enough watermarks left (402); `error.trialQuota` remaining, `error.required` needed |
-| `PayloadTooLargeError` | File, page count, dimensions or complexity over the limit (413) |
+| `PayloadTooLargeError` | Over a limit (413): the request size, a PDF's page count, image dimensions, or a PDF page too complex to watermark (the message names the page). A request over the size limit is refused before it reaches the API, so its message names no limit |
 | `NotFoundError` | Unknown watermark, or its output expired (404) |
 | `ServiceUnavailableError` | Service overloaded (503) after all retries; `error.retryAfter` in seconds |
 | `TimeoutError` | The input did not finish in time; `error.timeoutMs` |
@@ -385,6 +397,42 @@ try {
   }
 }
 ```
+
+## Migrating from 1.x
+
+2.0 changes how `create()` reports failures, so code that catches its errors needs updating.
+
+- **Per-input failures arrive in a `PartialFailureError`.**
+  In 1.x, a 401, 402 or 503 at upload rejected `create()` with that error itself, such as an `AuthenticationError`.
+  Now every input runs to its end, and if any failed, `create()` rejects with a `PartialFailureError`, even for a one-input batch.
+  Look at each `error.failures[i].error` instead of the error `create()` threw:
+
+  ```typescript
+  // 1.x
+  catch (error) {
+    if (error instanceof AuthenticationError) rotateKey();
+  }
+
+  // 2.0
+  catch (error) {
+    if (error instanceof PartialFailureError &&
+        error.failures.some(f => f.error instanceof AuthenticationError)) {
+      rotateKey();
+    }
+  }
+  ```
+
+  `PartialFailureError` has no `status` of its own; each failure's `error.status` has it.
+- **A batch with some failures rejects.**
+  In 1.x, a batch whose jobs partly failed during processing resolved with the successful results, and reported the failures only through `onError`.
+  Now it rejects, and the successful results are in `error.results`, tagged with their input index, already downloaded and billed.
+- **`ValidationError` from `create()` itself still means nothing was uploaded.**
+  Inside `failures`, a `ValidationError` or `PayloadTooLargeError` is an input the API refused, at upload or while processing.
+- **The new `onSubmitError` callback** reports inputs that failed before a watermark ID came back; `onError` still reports jobs the API accepted.
+- **`WatermarkResult` and `WatermarkStatus` have a `fileType` field**, which code that builds them by hand, in tests for example, must now set.
+- **The CLI exits with code 1 when any file fails**, after writing every file that succeeded.
+  In 1.x it exited with 0 if at least one file succeeded.
+- **Node.js 20 or higher** is required.
 
 ## Filters
 

@@ -8,7 +8,7 @@
  */
 import { writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import SaferLayer from '../src/index.js';
+import SaferLayer, { PartialFailureError, type WatermarkResult } from '../src/index.js';
 
 async function main() {
   const client = new SaferLayer();
@@ -18,24 +18,38 @@ async function main() {
 
   console.log('Watermarking multiple images...\n');
 
-  const results = await client.watermarks.create({
-    watermarks: [
-      { image: './id-front.jpg', text: 'Submitted by Jane Doe for ACME Realty' },
-      { image: './id-back.jpg', text: 'Submitted by Jane Doe for ACME Realty' },
-      { image: './proof-of-address.jpg', text: 'Submitted by Jane Doe for ACME Realty' },
-    ],
-    onStatusChange: (id, status, index) => {
-      console.log(`  [${index}] ${id}: ${status.status}`);
-    },
-    onComplete: (id, result, index) => {
-      console.log(`  [${index}] ${id}: ✓ Completed in ${result.metadata.processingTime}ms`);
-    },
-    onError: (id, error, index) => {
-      console.log(`  [${index}] ${id}: ✗ Failed: ${error.message}`);
-    },
-  });
+  // When some inputs fail, create() rejects, but the ones that finished
+  // (and were billed) are in the error: save those too.
+  let results: WatermarkResult[];
+  try {
+    results = await client.watermarks.create({
+      watermarks: [
+        { image: './id-front.jpg', text: 'Submitted by Jane Doe for ACME Realty' },
+        { image: './id-back.jpg', text: 'Submitted by Jane Doe for ACME Realty' },
+        { image: './proof-of-address.jpg', text: 'Submitted by Jane Doe for ACME Realty' },
+      ],
+      onStatusChange: (id, status, index) => {
+        console.log(`  [${index}] ${id}: ${status.status}`);
+      },
+      onComplete: (id, result, index) => {
+        console.log(`  [${index}] ${id}: ✓ Completed in ${result.metadata.processingTime}ms`);
+      },
+      onError: (id, error, index) => {
+        console.log(`  [${index}] ${id}: ✗ Failed: ${error.message}`);
+      },
+      onSubmitError: (error, index) => {
+        console.log(`  [${index}] ✗ Not accepted: ${error.message}`);
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof PartialFailureError)) {
+      throw error;
+    }
+    console.log(`\n${error.failures.length} image(s) failed`);
+    results = error.results.map(r => r.result as WatermarkResult);
+  }
 
-  // Save all results
+  // Save every finished result
   for (const result of results) {
     await writeFile(join('./output', `${result.watermarkId}.png`), result.image);
   }
