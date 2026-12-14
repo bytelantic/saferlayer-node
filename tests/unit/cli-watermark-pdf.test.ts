@@ -9,6 +9,7 @@ import {
   PayloadTooLargeError,
   QuotaExceededError,
   SaferLayerError,
+  TimeoutError,
   ValidationError,
 } from '../../src/errors/index.js';
 import type { BatchFailure, BatchSuccess } from '../../src/errors/index.js';
@@ -225,6 +226,8 @@ describe('CLI watermark command with PDFs', () => {
         const quota = new QuotaExceededError('Trial quota exceeded', 12, 50);
         const tooComplex = new PayloadTooLargeError('Page 3: Page is too complex to watermark');
         options.onSubmitError?.(quota, 1);
+        // Like the SDK, which reports the API's 'failed' status first
+        options.onStatusChange?.('wm_2', { success: true, watermarkId: 'wm_2', status: 'failed', fileType: 'pdf' }, 2);
         options.onError?.('wm_2', tooComplex, 2);
         throw new PartialFailureError(
           [{ index: 1, error: quota }, { index: 2, watermarkId: 'wm_2', error: tooComplex }],
@@ -243,6 +246,8 @@ describe('CLI watermark command with PDFs', () => {
     // Named as on the command line, with the watermark ID once there is one
     expect(errored()).toContain(`✗ ${join(scratch.dir, 'annex.pdf')}: Quota exceeded: needs 50 watermarks, 12 remaining`);
     expect(errored()).toContain(`✗ ${join(scratch.dir, 'huge.pdf')} (wm_2): Page 3: Page is too complex to watermark`);
+    // The API failed that job, so it will not complete
+    expect(errored()).not.toContain('may still complete');
     expect(mockExit).toHaveBeenCalledWith(1);
 
     const lastFrame = stripAnsi(String(logUpdate.mock.calls.at(-1)![0]));
@@ -278,15 +283,35 @@ describe('CLI watermark command with PDFs', () => {
     expect(await readFile(join(outputDir, 'contract_watermarked_1.pdf'))).toEqual(WATERMARKED_PDF);
     expect(await readFile(join(outputDir, 'id_watermarked.png'))).toEqual(WATERMARKED_PNG);
 
-    expect(logged()).toContain('✓ Completed 2 file(s)');
+    expect(logged()).toContain('! Completed 2 file(s), 1 of them written under another name');
     expect(logged()).toContain('Successful: 2');
     expect(logged()).toContain('Watermarks used: 51 (50 PDF pages + 1 image)');
     expect(errored()).toContain(`! ${join(scratch.dir, 'contract.pdf')} (wm_0): EISDIR`);
-    expect(errored()).toContain(`written to ${join(outputDir, 'contract_watermarked_1.pdf')} instead`);
-    expect(mockExit).not.toHaveBeenCalled();
+    expect(errored()).toContain(
+      `written to ${join(outputDir, 'contract_watermarked_1.pdf')} instead, ` +
+      `so ${join(outputDir, 'contract_watermarked.pdf')} does not hold this run's output`
+    );
+    // A script must not read the usual name as this run's output
+    expect(mockExit).toHaveBeenCalledWith(1);
 
     const lastFrame = stripAnsi(String(logUpdate.mock.calls.at(-1)![0]));
     expect(lastFrame).toContain(`contract.pdf done → ${join(outputDir, 'contract_watermarked_1.pdf')}`);
+  });
+
+  it('says that an accepted file which timed out may still complete and be billed', async () => {
+    await run({ 'contract.pdf': TWO_PAGE_PDF_BUFFER }, async (options) => {
+      options.onStatusChange?.('wm_0', { success: true, watermarkId: 'wm_0', status: 'processing', fileType: 'pdf' }, 0);
+      const timeout = new TimeoutError('Timed out after 900000ms waiting for watermark wm_0', 900000);
+      options.onError?.('wm_0', timeout, 0);
+      throw new PartialFailureError([{ index: 0, watermarkId: 'wm_0', error: timeout }], []);
+    });
+
+    expect(errored()).toContain(`✗ ${join(scratch.dir, 'contract.pdf')} (wm_0): Timed out after 900000ms`);
+    expect(errored()).toContain(
+      'The API accepted it, and it may still complete and be billed: check GET /api/watermarks/wm_0 before running it again'
+    );
+    expect(logged()).toContain('Watermarks used: 0');
+    expect(mockExit).toHaveBeenCalledWith(1);
   });
 
   it('says the key needs an Enterprise account on a 403 ENTERPRISE_ONLY', async () => {

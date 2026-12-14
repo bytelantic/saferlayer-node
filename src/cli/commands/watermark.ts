@@ -1,6 +1,6 @@
 import { Command } from 'commander';
 import { constants } from 'node:fs';
-import { writeFile, mkdir, access } from 'node:fs/promises';
+import { open, unlink, mkdir, access } from 'node:fs/promises';
 import { resolve, basename, extname, join } from 'node:path';
 import logUpdate from 'log-update';
 import pLimit from 'p-limit';
@@ -33,14 +33,23 @@ interface FileStatus {
   /** The file as named on the command line, to show to the user */
   label: string;
   status: WatermarkJobStatus | 'pending';
+  /** The last status the API reported for the file's job */
+  apiStatus?: WatermarkJobStatus;
   watermarkId?: string;
   pages?: WatermarkPageProgress;
   error?: string;
   outputPath?: string;
+  /** The output name first tried; outputPath differs when that write failed */
+  firstOutputPath?: string;
+  /** When the output was first to be written: the job had just completed */
+  completedAt?: number;
 }
 
 /** How many input files are opened at once to detect their type. */
 const MAX_OPEN_FILES = 20;
+
+/** How long the API keeps a completed job's output. */
+const OUTPUT_RETENTION_MS = 60 * 60 * 1000;
 
 /** Extension of the watermarked output: the API returns PNGs for images. */
 const OUTPUT_EXTENSIONS: Record<WatermarkFileType, string> = {
@@ -128,6 +137,28 @@ function outputBytes(result: WatermarkResult | PdfWatermarkResult): Buffer {
   return result.fileType === 'pdf' ? result.pdf : result.image;
 }
 
+/**
+ * Write a file, and remove it again if the write fails once it is open, so
+ * that no partial output is left under an output name. A file that could not
+ * be opened is left as it was.
+ */
+async function writeWhole(path: string, data: Buffer): Promise<void> {
+  const handle = await open(path, 'w');
+  try {
+    await handle.writeFile(data);
+    await handle.close();
+  } catch (error) {
+    await handle.close(); // does nothing if it was already closed
+    await unlink(path);
+    throw error;
+  }
+}
+
+/** A local time as HH:MM. */
+function clockTime(time: number): string {
+  return new Date(time).toTimeString().slice(0, 5);
+}
+
 export const watermarkCommand = new Command('watermark')
   .description('Watermark one or more files (images or PDFs)')
   .requiredOption('-t, --text <text>', 'Watermark text')
@@ -195,18 +226,21 @@ export const watermarkCommand = new Command('watermark')
 
       // Write a file's output under its next free output name
       const writeOutput = async (index: number, result: WatermarkResult | PdfWatermarkResult) => {
-        const originalFile = fileStatuses[index].file;
-        const baseName = basename(originalFile, extname(originalFile));
+        const entry = fileStatuses[index];
+        // The first call comes from onComplete, as soon as the job completed
+        entry.completedAt ??= Date.now();
+        const baseName = basename(entry.file, extname(entry.file));
         const outputPath = await claimOutputPath(
           outputDir,
           baseName,
           OUTPUT_EXTENSIONS[result.fileType],
           claimedPaths
         );
+        entry.firstOutputPath ??= outputPath;
 
-        await writeFile(outputPath, outputBytes(result));
-        fileStatuses[index].status = 'completed';
-        fileStatuses[index].outputPath = outputPath;
+        await writeWhole(outputPath, outputBytes(result));
+        entry.status = 'completed';
+        entry.outputPath = outputPath;
         render();
       };
 
@@ -227,6 +261,7 @@ export const watermarkCommand = new Command('watermark')
           onStatusChange: (id, status, index) => {
             const entry = fileStatuses[index];
             entry.watermarkId = id;
+            entry.apiStatus = status.status;
             if (status.pages) {
               entry.pages = status.pages;
             }
@@ -276,10 +311,14 @@ export const watermarkCommand = new Command('watermark')
       logUpdate.done();
 
       console.log();
-      if (failures.length === 0) {
-        console.log(pc.green(`✓ Completed ${results.length} file(s)`));
-      } else {
+      if (failures.length > 0) {
         console.log(pc.red(`✗ ${failures.length} of ${files.length} file(s) failed`));
+      } else if (rewritten.length > 0) {
+        console.log(pc.yellow(
+          `! Completed ${results.length} file(s), ${rewritten.length} of them written under another name`
+        ));
+      } else {
+        console.log(pc.green(`✓ Completed ${results.length} file(s)`));
       }
       console.log();
       console.log(pc.dim('  Successful:'), pc.green(results.length.toString()));
@@ -297,9 +336,10 @@ export const watermarkCommand = new Command('watermark')
       if (rewritten.length > 0) {
         console.error();
         for (const failure of rewritten) {
-          const { label, outputPath } = fileStatuses[failure.index];
+          const { label, outputPath, firstOutputPath } = fileStatuses[failure.index];
           console.error(pc.yellow(
-            `  ! ${label} (${failure.watermarkId}): ${describeFailure(failure.error)}; written to ${outputPath} instead`
+            `  ! ${label} (${failure.watermarkId}): ${describeFailure(failure.error)}; ` +
+            `written to ${outputPath} instead, so ${firstOutputPath} does not hold this run's output`
           ));
         }
       }
@@ -307,17 +347,31 @@ export const watermarkCommand = new Command('watermark')
       if (failures.length > 0) {
         console.error();
         for (const failure of failures) {
-          const { label } = fileStatuses[failure.index];
+          const { label, apiStatus, completedAt } = fileStatuses[failure.index];
           const id = failure.watermarkId ? ` (${failure.watermarkId})` : '';
           console.error(pc.red(`  ✗ ${label}${id}: ${describeFailure(failure.error)}`));
           const rewriteError = rewriteErrors.get(failure.index);
           if (rewriteError !== undefined) {
+            // writeOutput sets completedAt before anything in it can fail
             console.error(pc.red(
               `    Its output is billed, and writing it again failed too (${rewriteError.message}). ` +
-              `Download it within 1 hour with GET /api/watermarks/${failure.watermarkId}/download`
+              `Download it before ${clockTime(completedAt! + OUTPUT_RETENTION_MS)}, 1 hour after it completed, ` +
+              `with GET /api/watermarks/${failure.watermarkId}/download and your X-Api-Key header`
+            ));
+          } else if (failure.watermarkId !== undefined && failure.result === undefined && apiStatus !== 'failed') {
+            // Accepted, and not failed by the API: a timeout or an error
+            // while polling or downloading. The job may still complete.
+            console.error(pc.red(
+              `    The API accepted it, and it may still complete and be billed: check ` +
+              `GET /api/watermarks/${failure.watermarkId} before running it again`
             ));
           }
         }
+      }
+
+      // A file written under another name did not fail, but a script that
+      // reads the usual name must not take what is there for this run's output.
+      if (failures.length > 0 || rewritten.length > 0) {
         process.exit(1);
       }
 

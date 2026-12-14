@@ -22,9 +22,17 @@ vi.mock('../../src/files.js', () => ({
   detectFileType: vi.fn().mockResolvedValue('image'),
 }));
 
+// Writes the bytes of an output, through the handle open() returns: it
+// succeeds unless a test makes it fail.
+const writeOutputBytes = vi.hoisted(() => vi.fn());
+
 // No output file exists yet, and the output directory is writable.
 vi.mock('node:fs/promises', () => ({
-  writeFile: vi.fn().mockResolvedValue(undefined),
+  open: vi.fn(async (path: string) => ({
+    writeFile: (data: Buffer) => writeOutputBytes(path, data),
+    close: vi.fn().mockResolvedValue(undefined),
+  })),
+  unlink: vi.fn().mockResolvedValue(undefined),
   mkdir: vi.fn().mockResolvedValue(undefined),
   access: vi.fn((_path: string, mode?: number) =>
     mode === undefined ? Promise.reject(new Error('ENOENT')) : Promise.resolve()
@@ -267,7 +275,10 @@ describe('CLI Watermark Command', () => {
     it('says how to download a billed output it could not write, even on a retry', async () => {
       process.env.SAFERLAYER_API_KEY = 'sl_key';
       const { SaferLayerClient } = await import('../../src/client.js');
-      const { writeFile } = await import('node:fs/promises');
+      const { open, unlink } = await import('node:fs/promises');
+      // The job completes at 13:03, local time
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(2026, 0, 1, 13, 3));
 
       // Like the SDK: an output whose onComplete threw is kept on its failure
       const output: WatermarkResult = {
@@ -288,15 +299,21 @@ describe('CLI Watermark Command', () => {
       (SaferLayerClient as any).mockImplementation(() => ({
         watermarks: { create: mockCreate },
       }));
-      vi.mocked(writeFile)
-        .mockRejectedValueOnce(new Error("ENOSPC: no space left on device, open 'image_watermarked.png'"))
-        .mockRejectedValueOnce(new Error("ENOSPC: no space left on device, open 'image_watermarked_1.png'"));
+      writeOutputBytes
+        .mockRejectedValueOnce(new Error('ENOSPC: no space left on device, write'))
+        .mockRejectedValueOnce(new Error('ENOSPC: no space left on device, write'));
 
-      await watermarkCommand.parseAsync(['image.jpg', '-t', 'test'], { from: 'user' }).catch(() => {});
+      try {
+        await watermarkCommand.parseAsync(['image.jpg', '-t', 'test'], { from: 'user' }).catch(() => {});
+      } finally {
+        vi.useRealTimers();
+      }
 
       // Written once more, under the next free name
-      expect(vi.mocked(writeFile).mock.calls.map(([path]) => basename(String(path))))
-        .toEqual(['image_watermarked.png', 'image_watermarked_1.png']);
+      const names = ['image_watermarked.png', 'image_watermarked_1.png'];
+      expect(vi.mocked(open).mock.calls.map(([path]) => basename(String(path)))).toEqual(names);
+      // Neither partial file is left behind
+      expect(vi.mocked(unlink).mock.calls.map(([path]) => basename(String(path)))).toEqual(names);
 
       const stripAnsi = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, '');
       const logged = mockConsoleLog.mock.calls.map(args => stripAnsi(args.join(' '))).join('\n');
@@ -305,11 +322,47 @@ describe('CLI Watermark Command', () => {
       expect(logged).toContain('Failed: 1');
       // Billed, so counted as used
       expect(logged).toContain('Watermarks used: 1 (1 image)');
-      expect(errored).toContain("✗ image.jpg (wm_1): ENOSPC: no space left on device, open 'image_watermarked.png'");
+      expect(errored).toContain('✗ image.jpg (wm_1): ENOSPC: no space left on device, write');
       expect(errored).toContain(
-        "Its output is billed, and writing it again failed too (ENOSPC: no space left on device, open 'image_watermarked_1.png'). " +
-        'Download it within 1 hour with GET /api/watermarks/wm_1/download'
+        'Its output is billed, and writing it again failed too (ENOSPC: no space left on device, write). ' +
+        'Download it before 14:03, 1 hour after it completed, ' +
+        'with GET /api/watermarks/wm_1/download and your X-Api-Key header'
       );
+      expect(mockExit).toHaveBeenCalledWith(1);
+    });
+
+    it('leaves a file it could not open as it was', async () => {
+      process.env.SAFERLAYER_API_KEY = 'sl_key';
+      const { SaferLayerClient } = await import('../../src/client.js');
+      const { open, unlink } = await import('node:fs/promises');
+
+      const output: WatermarkResult = {
+        fileType: 'image',
+        watermarkId: 'wm_1',
+        image: Buffer.from('img'),
+        metadata: { originalSize: { width: 1, height: 1 }, watermarkedSize: { width: 1, height: 1 }, processingTime: 1 },
+      };
+      const mockCreate = vi.fn(async (options: WatermarkOptions) => {
+        try {
+          await options.onComplete?.('wm_1', output, 0);
+        } catch (error) {
+          options.onError?.('wm_1', error as Error, 0);
+          throw new PartialFailureError([{ index: 0, watermarkId: 'wm_1', error: error as Error, result: output }], []);
+        }
+        return [output];
+      });
+      (SaferLayerClient as any).mockImplementation(() => ({
+        watermarks: { create: mockCreate },
+      }));
+      // Someone else's file, at the usual name
+      vi.mocked(open).mockRejectedValueOnce(new Error("EACCES: permission denied, open 'image_watermarked.png'"));
+
+      await watermarkCommand.parseAsync(['image.jpg', '-t', 'test'], { from: 'user' }).catch(() => {});
+
+      expect(vi.mocked(open).mock.calls.map(([path]) => basename(String(path))))
+        .toEqual(['image_watermarked.png', 'image_watermarked_1.png']);
+      expect(unlink).not.toHaveBeenCalled();
+      expect(writeOutputBytes).toHaveBeenCalledTimes(1);
       expect(mockExit).toHaveBeenCalledWith(1);
     });
   });

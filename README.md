@@ -243,8 +243,10 @@ While PDFs process, the status line shows their pages, e.g. `contract.pdf proces
 The summary reports the watermarks used, e.g. `Watermarks used: 51 (50 PDF pages + 1 image)`.
 
 If some files fail, the others are still written, each failure is listed with its reason, and the command exits with code 1.
-If writing a finished file's output fails, the CLI tries once more under the next free name, such as `contract_watermarked_1.pdf`.
-If that fails too, the output still counts in `Watermarks used`, since it is billed, and the CLI prints how to download it within the hour.
+If writing a finished file's output fails, the CLI tries once more under the next free name, such as `contract_watermarked_1.pdf`, and exits with code 1 too: the usual name may hold an older file, not this run's output.
+A write that fails leaves no partial file behind.
+If the second write fails too, the output still counts in `Watermarks used`, since it is billed, and the CLI prints the time until which it can be downloaded, 1 hour after it completed.
+A file the API accepted but that failed later without the job failing, on a timeout for example, may still complete and be billed: the CLI says so, with the request that checks it.
 
 #### health
 
@@ -466,10 +468,10 @@ try {
 - **`WatermarkResult` and `WatermarkStatus` have a `fileType` field**, which code that builds them by hand, in tests for example, must now set.
 - **Inputs typed `any` give results typed `WatermarkResult | PdfWatermarkResult`**, since an `any` input could be a PDF, so reading `result.image` no longer compiles.
   Type the inputs as `WatermarkInput[]` to get `WatermarkResult[]` back, or narrow each result by `result.fileType`.
-- **The CLI exits with code 1 when any file fails**, after writing every file that succeeded.
+- **The CLI exits with code 1 when any file fails**, after writing every file that succeeded, and when any output was written under another name than `{original-name}_watermarked{ext}` because writing that name failed.
   In 1.x it exited with 0 if at least one file succeeded.
 - **The CLI's summary changed.**
-  It reads `✓ Completed N file(s)` (1.x: `image(s)`, even when some failed), or `✗ F of N file(s) failed`, and adds a `Watermarks used` line.
+  It reads `✓ Completed N file(s)` (1.x: `image(s)`, even when some failed), `! Completed N file(s), R of them written under another name`, or `✗ F of N file(s) failed`, and adds a `Watermarks used` line.
   Each failed file is also listed with its reason on stderr; in 1.x a file that failed while others succeeded showed only in its status line on stdout.
 - **Node.js 20 or higher** is required.
 
