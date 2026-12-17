@@ -1,10 +1,20 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { SaferLayerClient, prepareImage } from '../../src/client.js';
-import { MaxRetriesExceededError, SaferLayerError, AuthenticationError } from '../../src/errors/index.js';
+import { getEventListeners } from 'node:events';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { SaferLayerClient } from '../../src/client.js';
+import {
+  MaxRetriesExceededError,
+  SaferLayerError,
+  AuthenticationError,
+  NotReadyError,
+  QuotaExceededError,
+  PayloadTooLargeError,
+  TimeoutError,
+} from '../../src/errors/index.js';
 import {
   mockFetchResponse,
   mockFetchSequence,
-  mockFetchError,
   mockFetchErrorThenSuccess,
   restoreFetch,
 } from '../helpers/mock-fetch.js';
@@ -295,6 +305,40 @@ describe('SaferLayerClient', () => {
   });
 
   describe('request() - Timeout Handling', () => {
+    // A timer left pending keeps Node running until it fires: a script whose
+    // request failed on a network error would hang for the whole timeout.
+    it('leaves no timer behind when fetch throws', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('ECONNREFUSED')));
+      const client = new SaferLayerClient({ apiKey: 'key', maxRetries: 0, timeout: 300_000 });
+
+      await expect(client.request('GET', '/test')).rejects.toBeInstanceOf(MaxRetriesExceededError);
+
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    // Polling sends a request a second with the caller's one signal; every
+    // request used to leave a listener on it for good.
+    it("removes its listener from the caller's signal", async () => {
+      mockFetchResponse({ ok: true, status: 200, body: { success: true } });
+      const client = new SaferLayerClient({ apiKey: 'key' });
+      const shutdown = new AbortController();
+
+      for (let i = 0; i < 3; i++) {
+        await client.request('GET', '/test', { signal: shutdown.signal });
+      }
+
+      expect(getEventListeners(shutdown.signal, 'abort')).toHaveLength(0);
+    });
+
+    it('leaves no timer behind after a response', async () => {
+      mockFetchResponse({ ok: true, status: 200, body: { success: true } });
+      const client = new SaferLayerClient({ apiKey: 'key', timeout: 300_000 });
+
+      await client.request('GET', '/test');
+
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
     it('throws error when request exceeds timeout', async () => {
       vi.useRealTimers();
 
@@ -312,7 +356,10 @@ describe('SaferLayerClient', () => {
 
       const client = new SaferLayerClient({ apiKey: 'key', timeout: 50 });
 
-      await expect(client.request('GET', '/test')).rejects.toThrow(/timed out/i);
+      const error = await client.request('GET', '/test').catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(TimeoutError);
+      expect((error as TimeoutError).message).toBe('Request timed out after 50ms');
+      expect((error as TimeoutError).timeoutMs).toBe(50);
 
       vi.useFakeTimers();
     }, 10000); // 10 second timeout for this test
@@ -335,6 +382,77 @@ describe('SaferLayerClient', () => {
     });
   });
 
+
+  // Timeouts over a real connection: a mocked fetch cannot show how fetch's
+  // own stream behaves when the request is aborted mid-body, and one that
+  // rejects on its own hides whether the client aborts a request whose
+  // response headers never come.
+  describe('request() - Response bodies over a real connection', () => {
+    let server: Server;
+    let apiUrl: string;
+
+    beforeEach(async () => {
+      vi.useRealTimers();
+      server = createServer((req, res) => {
+        if (req.url === '/silent') {
+          // Accepts the request and never answers, not even with headers
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        if (req.url === '/stall') {
+          // One chunk, then nothing, and the response never ends
+          res.write(Buffer.alloc(1024));
+          return;
+        }
+        // Ten 1 KB chunks, 100 ms apart: the body takes about a second
+        let sent = 0;
+        const timer = setInterval(() => {
+          res.write(Buffer.alloc(1024, sent));
+          sent++;
+          if (sent === 10) {
+            clearInterval(timer);
+            res.end();
+          }
+        }, 100);
+      });
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+      apiUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+
+    afterEach(async () => {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    });
+
+    it('completes a body that keeps arriving for longer than the timeout', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key', apiUrl, timeout: 400, maxRetries: 0 });
+
+      const response = await client.request<Response>('GET', '/slow', { parseJson: false });
+
+      const body = Buffer.from(await response.arrayBuffer());
+      expect(body).toEqual(Buffer.concat(Array.from({ length: 10 }, (_, i) => Buffer.alloc(1024, i))));
+    });
+
+    it('times out a body that stops arriving', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key', apiUrl, timeout: 400, maxRetries: 0 });
+
+      await expect(client.request('GET', '/stall', { parseJson: false }))
+        .rejects.toBeInstanceOf(TimeoutError);
+    });
+
+    it('times out a server that never sends response headers', async () => {
+      const client = new SaferLayerClient({ apiKey: 'key', apiUrl, timeout: 400, maxRetries: 0 });
+      const started = Date.now();
+
+      const error = await client.request('GET', '/silent').catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(TimeoutError);
+      expect((error as TimeoutError).message).toBe('Request timed out after 400ms');
+      const elapsed = Date.now() - started;
+      expect(elapsed).toBeGreaterThanOrEqual(390);
+      expect(elapsed).toBeLessThan(2000);
+    }, 5000);
+  });
   describe('requestPublic()', () => {
     it('does NOT include Authorization header', async () => {
       const mockFetch = mockFetchResponse({
@@ -399,34 +517,147 @@ describe('SaferLayerClient', () => {
       expect(mockFetch).toHaveBeenCalledTimes(2);
       expect(response.ok).toBe(true);
     });
-  });
-});
 
-describe('prepareImage', () => {
-  it('converts Buffer to Blob', async () => {
-    const buffer = Buffer.from('raw image bytes');
-    const blob = await prepareImage(buffer);
+    it('sends caller headers such as Idempotency-Key alongside the API key', async () => {
+      const mockFetch = mockFetchResponse({ body: { watermarkId: 'wm_123' } });
 
-    expect(blob).toBeInstanceOf(Blob);
-    expect(await blob.text()).toBe('raw image bytes');
-  });
+      const client = new SaferLayerClient({ apiKey: 'upload_key' });
+      await client.uploadFile('/api/upload', new FormData(), {
+        headers: { 'Idempotency-Key': 'key-1' },
+      });
 
-  it('returns Blob unchanged', async () => {
-    const original = new Blob(['blob data']);
-    const result = await prepareImage(original);
+      expect(mockFetch.mock.calls[0][1].headers).toEqual({
+        'X-Api-Key': 'upload_key',
+        'Idempotency-Key': 'key-1',
+      });
+    });
 
-    expect(result).toBe(original);
-  });
+    it('re-sends the same Idempotency-Key on every retry', async () => {
+      const mockFetch = mockFetchSequence([
+        { ok: false, status: 503, body: { error: 'Overloaded' } },
+        { ok: false, status: 502, body: { error: 'Bad gateway' } },
+        { ok: true, status: 200, body: { watermarkId: 'wm_123' } },
+      ]);
 
-  it('reads file from path and returns Blob', async () => {
-    // Mock fs.readFile
-    vi.mock('node:fs/promises', () => ({
-      readFile: vi.fn().mockResolvedValue(Buffer.from('file content')),
-    }));
+      const client = new SaferLayerClient({ apiKey: 'key', maxRetries: 2 });
+      const promise = client.uploadFile('/api/upload', new FormData(), {
+        headers: { 'Idempotency-Key': 'key-1' },
+      });
 
-    const { prepareImage: prepareImageWithMock } = await import('../../src/client.js');
-    const blob = await prepareImageWithMock('/path/to/image.png');
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.advanceTimersByTimeAsync(2000);
+      await promise;
 
-    expect(blob).toBeInstanceOf(Blob);
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      for (const call of mockFetch.mock.calls) {
+        expect(call[1].headers['Idempotency-Key']).toBe('key-1');
+      }
+    });
+
+    it('waits Retry-After and replays on 409 IDEMPOTENCY_IN_PROGRESS without using up retries', async () => {
+      const inProgress = {
+        ok: false,
+        status: 409,
+        headers: { 'Retry-After': '1' },
+        body: {
+          success: false,
+          code: 'IDEMPOTENCY_IN_PROGRESS',
+          error: 'A request with this Idempotency-Key is still being submitted',
+        },
+      };
+      const mockFetch = mockFetchSequence([
+        inProgress,
+        inProgress,
+        { ok: true, status: 200, body: { watermarkId: 'wm_123' } },
+      ]);
+
+      // maxRetries: 0 proves the replays do not draw on the retry budget.
+      const client = new SaferLayerClient({ apiKey: 'key', maxRetries: 0 });
+      const promise = client.uploadFile('/api/upload', new FormData(), {
+        headers: { 'Idempotency-Key': 'key-1' },
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      const response = await promise;
+
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(await response.json()).toEqual({ watermarkId: 'wm_123' });
+      for (const call of mockFetch.mock.calls) {
+        expect(call[1].headers['Idempotency-Key']).toBe('key-1');
+      }
+    });
+
+    // A 4xx would say the API refused the upload, while the attempt that
+    // holds the key may still create, and bill, a job.
+    it('gives up on IDEMPOTENCY_IN_PROGRESS after the request timeout with a TimeoutError', async () => {
+      mockFetchResponse({
+        ok: false,
+        status: 409,
+        headers: { 'Retry-After': '1' },
+        body: {
+          success: false,
+          code: 'IDEMPOTENCY_IN_PROGRESS',
+          error: 'Still being submitted',
+        },
+      });
+
+      const client = new SaferLayerClient({ apiKey: 'key', timeout: 3000 });
+      const promise = client.uploadFile('/api/upload', new FormData(), {
+        headers: { 'Idempotency-Key': 'key-1' },
+      });
+      const outcome = promise.catch((e: unknown) => e);
+
+      await vi.advanceTimersByTimeAsync(5000);
+      const error = await outcome as TimeoutError;
+
+      expect(error).toBeInstanceOf(TimeoutError);
+      expect(error.message).toBe(
+        'An earlier attempt with this Idempotency-Key was still being submitted after 3000ms; it may still create (and bill) a job'
+      );
+      expect(error.timeoutMs).toBe(3000);
+      expect(error.status).toBeUndefined();
+      expect(error.cause).toBeInstanceOf(SaferLayerError);
+      expect(error.cause).not.toBeInstanceOf(NotReadyError);
+      expect(error.cause).toMatchObject({ status: 409, code: 'IDEMPOTENCY_IN_PROGRESS' });
+    });
+
+    it('does not retry a 409 that is not IDEMPOTENCY_IN_PROGRESS', async () => {
+      const mockFetch = mockFetchResponse({
+        ok: false,
+        status: 409,
+        body: { success: false, error: 'Conflict' },
+      });
+
+      const client = new SaferLayerClient({ apiKey: 'key' });
+
+      await expect(client.uploadFile('/api/upload', new FormData())).rejects.toThrow(NotReadyError);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not retry a 402 or a 413', async () => {
+      const mockFetch = mockFetchSequence([
+        {
+          ok: false,
+          status: 402,
+          body: { success: false, code: 'QUOTA_EXCEEDED', error: 'Quota', trialQuota: 0, required: 1 },
+        },
+        { ok: false, status: 413, body: { success: false, error: 'Too large' } },
+      ]);
+
+      const client = new SaferLayerClient({ apiKey: 'key' });
+
+      await expect(client.uploadFile('/api/upload', new FormData())).rejects.toThrow(QuotaExceededError);
+      await expect(client.uploadFile('/api/upload', new FormData())).rejects.toThrow(PayloadTooLargeError);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
   });
 });

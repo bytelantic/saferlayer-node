@@ -1,5 +1,8 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { basename } from 'node:path';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { watermarkCommand } from '../../src/cli/commands/watermark.js';
+import { PartialFailureError } from '../../src/errors/index.js';
+import type { WatermarkOptions, WatermarkResult } from '../../src/types/index.js';
 
 // Mock dependencies
 vi.mock('../../src/client.js', () => ({
@@ -14,16 +17,32 @@ vi.mock('log-update', () => ({
   default: Object.assign(vi.fn(), { done: vi.fn() }),
 }));
 
+// The files named on the command line do not exist; treat them all as images.
+vi.mock('../../src/files.js', () => ({
+  detectFileType: vi.fn().mockResolvedValue('image'),
+}));
+
+// Writes the bytes of an output, through the handle open() returns: it
+// succeeds unless a test makes it fail.
+const writeOutputBytes = vi.hoisted(() => vi.fn());
+
+// No output file exists yet, and the output directory is writable.
 vi.mock('node:fs/promises', () => ({
-  writeFile: vi.fn().mockResolvedValue(undefined),
+  open: vi.fn(async (path: string) => ({
+    writeFile: (data: Buffer) => writeOutputBytes(path, data),
+    close: vi.fn().mockResolvedValue(undefined),
+  })),
+  unlink: vi.fn().mockResolvedValue(undefined),
   mkdir: vi.fn().mockResolvedValue(undefined),
-  access: vi.fn().mockRejectedValue(new Error('ENOENT')),
+  access: vi.fn((_path: string, mode?: number) =>
+    mode === undefined ? Promise.reject(new Error('ENOENT')) : Promise.resolve()
+  ),
 }));
 
 describe('CLI Watermark Command', () => {
-  let mockExit: ReturnType<typeof vi.spyOn>;
-  let mockConsoleError: ReturnType<typeof vi.spyOn>;
-  let mockConsoleLog: ReturnType<typeof vi.spyOn>;
+  let mockExit: MockInstance<typeof process.exit>;
+  let mockConsoleError: MockInstance<typeof console.error>;
+  let mockConsoleLog: MockInstance<typeof console.log>;
   const originalEnv = { ...process.env };
 
   beforeEach(() => {
@@ -90,7 +109,7 @@ describe('CLI Watermark Command', () => {
       const { SaferLayerClient } = await import('../../src/client.js');
 
       const mockCreate = vi.fn().mockResolvedValue([
-        { watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
       ]);
       (SaferLayerClient as any).mockImplementation(() => ({
         watermarks: { create: mockCreate },
@@ -115,7 +134,7 @@ describe('CLI Watermark Command', () => {
       const { watermarkCommand: cmd } = await import('../../src/cli/commands/watermark.js');
 
       const mockCreate = vi.fn().mockResolvedValue([
-        { watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
       ]);
       (SaferLayerClient as any).mockImplementation(() => ({
         watermarks: { create: mockCreate },
@@ -138,7 +157,7 @@ describe('CLI Watermark Command', () => {
       const { SaferLayerClient } = await import('../../src/client.js');
 
       const mockCreate = vi.fn().mockResolvedValue([
-        { watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
       ]);
       (SaferLayerClient as any).mockImplementation(() => ({
         watermarks: { create: mockCreate },
@@ -163,7 +182,7 @@ describe('CLI Watermark Command', () => {
       const { SaferLayerClient } = await import('../../src/client.js');
 
       const mockCreate = vi.fn().mockResolvedValue([
-        { watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_1', image: Buffer.from('img'), metadata: {} },
       ]);
       (SaferLayerClient as any).mockImplementation(() => ({
         watermarks: { create: mockCreate },
@@ -188,8 +207,8 @@ describe('CLI Watermark Command', () => {
       const { SaferLayerClient } = await import('../../src/client.js');
 
       const mockCreate = vi.fn().mockResolvedValue([
-        { watermarkId: 'wm_1', image: Buffer.from('img1'), metadata: {} },
-        { watermarkId: 'wm_2', image: Buffer.from('img2'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_1', image: Buffer.from('img1'), metadata: {} },
+        { fileType: 'image', watermarkId: 'wm_2', image: Buffer.from('img2'), metadata: {} },
       ]);
       (SaferLayerClient as any).mockImplementation(() => ({
         watermarks: { create: mockCreate },
@@ -224,6 +243,131 @@ describe('CLI Watermark Command', () => {
         { from: 'user' }
       ).catch(() => {});
 
+      expect(mockExit).toHaveBeenCalledWith(1);
+    });
+
+    it('fails before uploading anything when the output directory is not writable', async () => {
+      process.env.SAFERLAYER_API_KEY = 'sl_key';
+      const { SaferLayerClient } = await import('../../src/client.js');
+      const { access } = await import('node:fs/promises');
+      const { constants } = await import('node:fs');
+
+      const mockCreate = vi.fn();
+      (SaferLayerClient as any).mockImplementation(() => ({
+        watermarks: { create: mockCreate },
+      }));
+      vi.mocked(access).mockImplementationOnce((path, mode) =>
+        mode === constants.W_OK
+          ? Promise.reject(new Error(`EACCES: permission denied, access '${String(path)}'`))
+          : Promise.resolve()
+      );
+
+      await watermarkCommand.parseAsync(
+        ['node', 'test', 'image.jpg', '-t', 'test', '-o', '/read-only'],
+        { from: 'user' }
+      ).catch(() => {});
+
+      expect(mockCreate).not.toHaveBeenCalled();
+      expect(mockConsoleError).toHaveBeenCalledWith(expect.stringContaining('EACCES'));
+      expect(mockExit).toHaveBeenCalledWith(1);
+    });
+
+    it('says how to download a billed output it could not write, even on a retry', async () => {
+      process.env.SAFERLAYER_API_KEY = 'sl_key';
+      const { SaferLayerClient } = await import('../../src/client.js');
+      const { open, unlink } = await import('node:fs/promises');
+      // The job completes at 13:03, local time
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(2026, 0, 1, 13, 3));
+
+      // Like the SDK: 'completed' is reported before the download, and an
+      // output whose onComplete threw is kept on its failure
+      const output: WatermarkResult = {
+        fileType: 'image',
+        watermarkId: 'wm_1',
+        image: Buffer.from('img'),
+        metadata: { originalSize: { width: 1, height: 1 }, watermarkedSize: { width: 1, height: 1 }, processingTime: 1 },
+      };
+      const mockCreate = vi.fn(async (options: WatermarkOptions) => {
+        options.onStatusChange?.('wm_1', { success: true, watermarkId: 'wm_1', status: 'completed', fileType: 'image' }, 0);
+        // The download takes a while: the deadline counts from completion
+        vi.setSystemTime(new Date(2026, 0, 1, 13, 5));
+        options.onStatusChange?.('wm_1', { success: true, watermarkId: 'wm_1', status: 'downloading', fileType: 'image' }, 0);
+        try {
+          await options.onComplete?.('wm_1', output, 0);
+        } catch (error) {
+          options.onError?.('wm_1', error as Error, 0);
+          throw new PartialFailureError([{ index: 0, watermarkId: 'wm_1', error: error as Error, result: output }], []);
+        }
+        return [output];
+      });
+      (SaferLayerClient as any).mockImplementation(() => ({
+        watermarks: { create: mockCreate },
+      }));
+      writeOutputBytes
+        .mockRejectedValueOnce(new Error('ENOSPC: no space left on device, write'))
+        .mockRejectedValueOnce(new Error('ENOSPC: no space left on device, write'));
+
+      try {
+        await watermarkCommand.parseAsync(['image.jpg', '-t', 'test'], { from: 'user' }).catch(() => {});
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // Written once more, under the next free name
+      const names = ['image_watermarked.png', 'image_watermarked_1.png'];
+      expect(vi.mocked(open).mock.calls.map(([path]) => basename(String(path)))).toEqual(names);
+      // Neither partial file is left behind
+      expect(vi.mocked(unlink).mock.calls.map(([path]) => basename(String(path)))).toEqual(names);
+
+      const stripAnsi = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, '');
+      const logged = mockConsoleLog.mock.calls.map(args => stripAnsi(args.join(' '))).join('\n');
+      const errored = mockConsoleError.mock.calls.map(args => stripAnsi(args.join(' '))).join('\n');
+      expect(logged).toContain('Successful: 0');
+      expect(logged).toContain('Failed: 1');
+      // Billed, so counted as used
+      expect(logged).toContain('Watermarks used: 1 (1 image)');
+      expect(errored).toContain('✗ image.jpg (wm_1): ENOSPC: no space left on device, write');
+      expect(errored).toContain(
+        'Its output is billed, and writing it again failed too (ENOSPC: no space left on device, write). ' +
+        'Download it before 14:03, 1 hour after it completed, ' +
+        'with GET /api/watermarks/wm_1/download and your X-Api-Key header'
+      );
+      expect(mockExit).toHaveBeenCalledWith(1);
+    });
+
+    it('leaves a file it could not open as it was', async () => {
+      process.env.SAFERLAYER_API_KEY = 'sl_key';
+      const { SaferLayerClient } = await import('../../src/client.js');
+      const { open, unlink } = await import('node:fs/promises');
+
+      const output: WatermarkResult = {
+        fileType: 'image',
+        watermarkId: 'wm_1',
+        image: Buffer.from('img'),
+        metadata: { originalSize: { width: 1, height: 1 }, watermarkedSize: { width: 1, height: 1 }, processingTime: 1 },
+      };
+      const mockCreate = vi.fn(async (options: WatermarkOptions) => {
+        try {
+          await options.onComplete?.('wm_1', output, 0);
+        } catch (error) {
+          options.onError?.('wm_1', error as Error, 0);
+          throw new PartialFailureError([{ index: 0, watermarkId: 'wm_1', error: error as Error, result: output }], []);
+        }
+        return [output];
+      });
+      (SaferLayerClient as any).mockImplementation(() => ({
+        watermarks: { create: mockCreate },
+      }));
+      // Someone else's file, at the usual name
+      vi.mocked(open).mockRejectedValueOnce(new Error("EACCES: permission denied, open 'image_watermarked.png'"));
+
+      await watermarkCommand.parseAsync(['image.jpg', '-t', 'test'], { from: 'user' }).catch(() => {});
+
+      expect(vi.mocked(open).mock.calls.map(([path]) => basename(String(path))))
+        .toEqual(['image_watermarked.png', 'image_watermarked_1.png']);
+      expect(unlink).not.toHaveBeenCalled();
+      expect(writeOutputBytes).toHaveBeenCalledTimes(1);
       expect(mockExit).toHaveBeenCalledWith(1);
     });
   });

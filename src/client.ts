@@ -1,13 +1,15 @@
-import { readFile } from 'node:fs/promises';
 import type {
   SaferLayerClientOptions,
   RequestOptions,
-  WatermarkInput,
 } from './types/index.js';
 import {
   SaferLayerError,
   parseErrorResponse,
+  readErrorBody,
+  errorFromResponse,
+  IDEMPOTENCY_IN_PROGRESS,
   MaxRetriesExceededError,
+  TimeoutError,
 } from './errors/index.js';
 import { Watermarks } from './resources/watermarks.js';
 import { Health } from './resources/health.js';
@@ -24,7 +26,7 @@ const DEFAULT_MAX_RETRIES = 3;
  * ```typescript
  * import SaferLayer from '@saferlayer/client';
  *
- * const client = new SaferLayer({ apiKey: 'sl_live_...' });
+ * const client = new SaferLayer({ apiKey: 'sk_...' });
  *
  * // Watermark one or more images
  * const results = await client.watermarks.create({
@@ -72,7 +74,15 @@ export class SaferLayerClient {
 
   /**
    * Make an authenticated request to the API.
-   * Handles retries with exponential backoff for 503 and 5xx errors.
+   * Handles retries with exponential backoff for 503 and 5xx errors and
+   * network failures, honoring Retry-After when the server sends it.
+   *
+   * A 409 with code `IDEMPOTENCY_IN_PROGRESS` means the server is still
+   * submitting an earlier attempt that carried the same Idempotency-Key.
+   * That is not a failure, so it is retried after its Retry-After without
+   * using up `maxRetries`, for at most `timeout` milliseconds. Past that,
+   * it throws a `TimeoutError`, whose `cause` is the 409, since that
+   * earlier attempt may still create a job.
    */
   async request<T = unknown>(
     method: string,
@@ -94,56 +104,62 @@ export class SaferLayerClient {
 
     const url = new URL(path, this.apiUrl).toString();
     let lastError: Error | null = null;
+    let attempt = 0;
+    let inProgressSince: number | undefined;
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    while (true) {
       try {
-        // Create abort controller for timeout
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeout);
-
-        // Combine signals if user provided one
-        const combinedSignal = signal
-          ? combineSignals(signal, controller.signal)
-          : controller.signal;
-
-        const response = await fetch(url, {
-          method,
-          headers: {
-            'X-Api-Key': this.apiKey,
-            ...headers,
+        const response = await exchange(
+          url,
+          {
+            method,
+            headers: {
+              'X-Api-Key': this.apiKey,
+              ...headers,
+            },
+            body,
           },
-          body,
-          signal: combinedSignal,
-        });
-
-        clearTimeout(timeoutId);
+          timeout,
+          signal
+        );
 
         // Success
         if (response.ok) {
-          if (parseJson) {
-            return await response.json() as T;
-          }
-          return response as unknown as T;
+          return (parseJson ? await response.json() : response) as T;
         }
 
-        // Get retry-after header for 503
         const retryAfterHeader = response.headers.get('Retry-After');
         const retryAfter = retryAfterHeader ? parseInt(retryAfterHeader, 10) : undefined;
 
-        // Check if we should retry
-        const shouldRetry = (response.status === 503 || response.status >= 500) && attempt < maxRetries;
-
-        if (shouldRetry) {
+        if (response.status >= 500 && attempt < maxRetries) {
           const delay = retryAfter
             ? retryAfter * 1000
             : this.retryDelay * Math.pow(2, attempt);
-          
+
           await sleep(delay);
+          attempt++;
           continue;
         }
 
+        const errorBody = await readErrorBody(response);
+
+        if (response.status === 409 && errorBody?.code === IDEMPOTENCY_IN_PROGRESS) {
+          inProgressSince ??= Date.now();
+          if (Date.now() - inProgressSince < timeout) {
+            await sleep(retryAfter ? retryAfter * 1000 : this.retryDelay);
+            continue;
+          }
+          // Not the 409 itself: a 4xx says the API refused the request,
+          // but the earlier attempt may still create, and bill, a job.
+          throw new TimeoutError(
+            `An earlier attempt with this Idempotency-Key was still being submitted after ${timeout}ms; it may still create (and bill) a job`,
+            timeout,
+            errorFromResponse(response, errorBody, retryAfter)
+          );
+        }
+
         // Not retryable or out of retries - throw appropriate error
-        await parseErrorResponse(response, retryAfter);
+        throw errorFromResponse(response, errorBody, retryAfter);
 
       } catch (error) {
         if (error instanceof SaferLayerError) {
@@ -155,17 +171,18 @@ export class SaferLayerClient {
           if (signal?.aborted) {
             throw new SaferLayerError('Request was cancelled');
           }
-          throw new SaferLayerError(`Request timed out after ${timeout}ms`);
+          throw new TimeoutError(`Request timed out after ${timeout}ms`, timeout);
         }
 
         // Network or other error - retry if we have retries left
         lastError = error instanceof Error ? error : new Error(String(error));
-        
-        if (attempt < maxRetries) {
-          const delay = this.retryDelay * Math.pow(2, attempt);
-          await sleep(delay);
-          continue;
+
+        if (attempt >= maxRetries) {
+          break;
         }
+
+        await sleep(this.retryDelay * Math.pow(2, attempt));
+        attempt++;
       }
     }
 
@@ -186,20 +203,9 @@ export class SaferLayerClient {
     const { timeout = this.timeout, signal } = options;
 
     const url = new URL(path, this.apiUrl).toString();
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeout);
-
-    const combinedSignal = signal
-      ? combineSignals(signal, controller.signal)
-      : controller.signal;
 
     try {
-      const response = await fetch(url, {
-        method,
-        signal: combinedSignal,
-      });
-
-      clearTimeout(timeoutId);
+      const response = await exchange(url, { method }, timeout, signal);
 
       if (!response.ok) {
         await parseErrorResponse(response);
@@ -207,8 +213,6 @@ export class SaferLayerClient {
 
       return await response.json() as T;
     } catch (error) {
-      clearTimeout(timeoutId);
-      
       if (error instanceof SaferLayerError) {
         throw error;
       }
@@ -217,7 +221,7 @@ export class SaferLayerClient {
         if (signal?.aborted) {
           throw new SaferLayerError('Request was cancelled');
         }
-        throw new SaferLayerError(`Request timed out after ${timeout}ms`);
+        throw new TimeoutError(`Request timed out after ${timeout}ms`, timeout);
       }
 
       throw new SaferLayerError(
@@ -229,127 +233,92 @@ export class SaferLayerClient {
   /**
    * Upload a file with form data.
    * Returns the raw Response for handling binary data.
+   *
+   * Retries like `request()`. Every retry re-sends the same `headers`, so an
+   * `Idempotency-Key` passed here covers all attempts of the upload.
    */
   async uploadFile(
     path: string,
     formData: FormData,
-    options: RequestOptions = {}
+    options: RequestOptions & { headers?: Record<string, string> } = {}
   ): Promise<Response> {
-    const {
-      maxRetries = this.maxRetries,
-      timeout = this.timeout,
-      signal,
-    } = options;
+    return await this.request<Response>('POST', path, {
+      ...options,
+      body: formData,
+      parseJson: false,
+    });
+  }
+}
 
-    const url = new URL(path, this.apiUrl).toString();
-    let lastError: Error | null = null;
+/**
+ * One HTTP exchange: send the request and read the whole response body,
+ * under `timeout` and the caller's `signal`. Until the response headers
+ * arrive, the exchange may take `timeout` milliseconds in all. After that,
+ * the body may take as long as it keeps arriving, and times out only when
+ * no data arrives for `timeout` milliseconds: a large download on a slow
+ * link completes, and a stalled one does not hang.
+ *
+ * Returns the response with its body already read, and nothing outlives
+ * the call: the timer is cleared and the listener on the caller's signal
+ * removed, which a caller that reuses one signal for many requests
+ * (polling does) would otherwise pile up.
+ */
+async function exchange(
+  url: string,
+  init: RequestInit,
+  timeout: number,
+  signal: AbortSignal | undefined
+): Promise<Response> {
+  const controller = new AbortController();
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const restartTimer = () => {
+    clearTimeout(timeoutId);
+    timeoutId = setTimeout(() => controller.abort(), timeout);
+  };
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort);
+  if (signal?.aborted) {
+    controller.abort();
+  }
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeout);
+  try {
+    restartTimer();
+    const response = await fetch(url, { ...init, signal: controller.signal });
 
-        const combinedSignal = signal
-          ? combineSignals(signal, controller.signal)
-          : controller.signal;
-
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'X-Api-Key': this.apiKey,
-          },
-          body: formData,
-          signal: combinedSignal,
-        });
-
-        clearTimeout(timeoutId);
-
-        if (response.ok) {
-          return response;
+    const chunks: Uint8Array[] = [];
+    if (response.body) {
+      const reader = response.body.getReader();
+      while (true) {
+        restartTimer();
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
         }
-
-        const retryAfterHeader = response.headers.get('Retry-After');
-        const retryAfter = retryAfterHeader ? parseInt(retryAfterHeader, 10) : undefined;
-
-        const shouldRetry = (response.status === 503 || response.status >= 500) && attempt < maxRetries;
-
-        if (shouldRetry) {
-          const delay = retryAfter
-            ? retryAfter * 1000
-            : this.retryDelay * Math.pow(2, attempt);
-          
-          await sleep(delay);
-          continue;
-        }
-
-        await parseErrorResponse(response, retryAfter);
-
-      } catch (error) {
-        if (error instanceof SaferLayerError) {
-          throw error;
-        }
-
-        if (error instanceof Error && error.name === 'AbortError') {
-          if (signal?.aborted) {
-            throw new SaferLayerError('Request was cancelled');
-          }
-          throw new SaferLayerError(`Request timed out after ${timeout}ms`);
-        }
-
-        lastError = error instanceof Error ? error : new Error(String(error));
-        
-        if (attempt < maxRetries) {
-          const delay = this.retryDelay * Math.pow(2, attempt);
-          await sleep(delay);
-          continue;
-        }
+        chunks.push(value);
       }
     }
 
-    throw new MaxRetriesExceededError(
-      `Failed after ${maxRetries + 1} attempts: ${lastError?.message ?? 'Unknown error'}`,
-      maxRetries + 1
-    );
+    // Pass the chunks on as they are. Joining them here, and again when the
+    // caller reads the body, would hold one more copy of every download.
+    const body = chunks.length > 0
+      ? new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of chunks) {
+              controller.enqueue(chunk);
+            }
+            controller.close();
+          },
+        })
+      : null;
+    return new Response(body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', abort);
   }
-}
-
-/**
- * Helper to prepare image for upload.
- * Converts file paths to Buffers.
- */
-export async function prepareImage(
-  image: WatermarkInput['image']
-): Promise<Blob> {
-  if (typeof image === 'string') {
-    // It's a file path - read it
-    const buffer = await readFile(image);
-    return new Blob([buffer]);
-  }
-  
-  if (Buffer.isBuffer(image)) {
-    return new Blob([image]);
-  }
-  
-  // Already a Blob
-  return image;
-}
-
-/**
- * Combine multiple AbortSignals into one.
- */
-function combineSignals(signal1: AbortSignal, signal2: AbortSignal): AbortSignal {
-  const controller = new AbortController();
-  
-  const abort = () => controller.abort();
-  
-  signal1.addEventListener('abort', abort);
-  signal2.addEventListener('abort', abort);
-  
-  if (signal1.aborted || signal2.aborted) {
-    controller.abort();
-  }
-  
-  return controller.signal;
 }
 
 export default SaferLayerClient;

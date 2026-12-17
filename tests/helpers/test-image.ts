@@ -1,7 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { writeFile, unlink, mkdir, copyFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -50,44 +48,6 @@ export const MINIMAL_PNG_BUFFER = Buffer.from([
   0x49, 0x45, 0x4e, 0x44, // IEND
   0xae, 0x42, 0x60, 0x82, // IEND CRC
 ]);
-
-let tempDir: string | null = null;
-
-/**
- * Get or create a temp directory for test files.
- */
-export async function getTempDir(): Promise<string> {
-  if (!tempDir) {
-    tempDir = join(tmpdir(), `saferlayer-test-${Date.now()}`);
-    await mkdir(tempDir, { recursive: true });
-  }
-  return tempDir;
-}
-
-/**
- * Create a temporary test image file.
- * Returns the file path.
- */
-export async function createTestImageFile(
-  filename = 'test-image.png',
-  buffer = TEST_PNG_10x10
-): Promise<string> {
-  const dir = await getTempDir();
-  const filepath = join(dir, filename);
-  await writeFile(filepath, buffer);
-  return filepath;
-}
-
-/**
- * Clean up a test file.
- */
-export async function cleanupTestFile(filepath: string): Promise<void> {
-  try {
-    await unlink(filepath);
-  } catch {
-    // Ignore errors (file may not exist)
-  }
-}
 
 /**
  * Check if a buffer is a valid PNG by checking the signature.

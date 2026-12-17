@@ -1,5 +1,38 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { formatDuration, formatBytes, getApiKey } from '../../src/cli/utils.js';
+import {
+  formatDuration,
+  formatBytes,
+  getApiKey,
+  plural,
+  formatWatermarkUsage,
+  describeFailure,
+} from '../../src/cli/utils.js';
+import {
+  PayloadTooLargeError,
+  QuotaExceededError,
+  SaferLayerError,
+} from '../../src/errors/index.js';
+import type { PdfWatermarkResult, WatermarkResult } from '../../src/types/index.js';
+
+const METADATA = {
+  originalSize: { width: 1, height: 1 },
+  watermarkedSize: { width: 1, height: 1 },
+  processingTime: 1,
+};
+
+const image = (): WatermarkResult => ({
+  fileType: 'image',
+  watermarkId: 'wm_image',
+  image: Buffer.from('png'),
+  metadata: METADATA,
+});
+
+const pdf = (pageCount: number): PdfWatermarkResult => ({
+  fileType: 'pdf',
+  watermarkId: 'wm_pdf',
+  pdf: Buffer.from('%PDF-'),
+  metadata: { ...METADATA, pageCount },
+});
 
 describe('CLI Utils', () => {
   describe('formatDuration', () => {
@@ -82,6 +115,52 @@ describe('CLI Utils', () => {
 
     it('returns undefined when option is undefined and env is not set', () => {
       expect(getApiKey(undefined)).toBeUndefined();
+    });
+  });
+
+  describe('plural', () => {
+    it('pluralizes every count but one', () => {
+      expect(plural(0, 'image')).toBe('0 images');
+      expect(plural(1, 'image')).toBe('1 image');
+      expect(plural(50, 'PDF page')).toBe('50 PDF pages');
+    });
+  });
+
+  describe('formatWatermarkUsage', () => {
+    it('counts one watermark per image and per PDF page', () => {
+      expect(formatWatermarkUsage([pdf(50), image()])).toBe('51 (50 PDF pages + 1 image)');
+    });
+
+    it('lists only the kinds present', () => {
+      expect(formatWatermarkUsage([image(), image()])).toBe('2 (2 images)');
+      expect(formatWatermarkUsage([pdf(1)])).toBe('1 (1 PDF page)');
+      expect(formatWatermarkUsage([pdf(3), pdf(4)])).toBe('7 (7 PDF pages)');
+    });
+
+    it('reports 0 when nothing succeeded', () => {
+      expect(formatWatermarkUsage([])).toBe('0');
+    });
+  });
+
+  describe('describeFailure', () => {
+    it('gives the required and remaining units of a quota error', () => {
+      expect(describeFailure(new QuotaExceededError('Trial quota exceeded', 12, 50)))
+        .toBe('Quota exceeded: needs 50 watermarks, 12 remaining');
+      expect(describeFailure(new QuotaExceededError('Trial quota exceeded', 0, 1)))
+        .toBe('Quota exceeded: needs 1 watermark, 0 remaining');
+    });
+
+    it('says an ENTERPRISE_ONLY key needs an Enterprise account', () => {
+      expect(describeFailure(new SaferLayerError('Forbidden', 403, undefined, 'ENTERPRISE_ONLY')))
+        .toBe('This API key needs an Enterprise account');
+    });
+
+    it('passes the limit message of a 413 and any other message through', () => {
+      expect(describeFailure(new PayloadTooLargeError('PDF exceeds the 50 MB limit')))
+        .toBe('PDF exceeds the 50 MB limit');
+      expect(describeFailure(new SaferLayerError('Forbidden', 403, undefined, 'OTHER'))).toBe('Forbidden');
+      expect(describeFailure(new Error('ENOSPC: no space left on device')))
+        .toBe('ENOSPC: no space left on device');
     });
   });
 });

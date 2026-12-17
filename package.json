@@ -1,6 +1,6 @@
 {
   "name": "@saferlayer/client",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "description": "Official Node.js client for the SaferLayer Watermark API",
   "author": "Bytelantic <support@saferlayer.com>",
   "license": "MIT",
@@ -29,13 +29,13 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "scripts": {
     "build": "tsup",
     "dev": "tsup --watch",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
+    "test": "vitest run tests/unit",
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
     "test:e2e": "vitest run tests/e2e",

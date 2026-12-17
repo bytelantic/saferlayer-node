@@ -4,7 +4,7 @@
  * Watermark one or more images with a single API call.
  * 
  * Run with:
- *   SAFERLAYER_API_KEY=sl_live_... npx tsx examples/basic.ts
+ *   SAFERLAYER_API_KEY=sk_... npx tsx examples/basic.ts
  */
 import { writeFile } from 'node:fs/promises';
 import SaferLayer from '../src/index.js';

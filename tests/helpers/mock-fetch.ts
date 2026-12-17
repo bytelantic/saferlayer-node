@@ -9,6 +9,17 @@ export interface MockResponseOptions {
 }
 
 /**
+ * The bytes a mock response body reads as: binary bodies (Buffers) as is,
+ * strings as UTF-8, anything else as its JSON text.
+ */
+function bodyBytes(body: unknown): ArrayBuffer {
+  const bytes = body instanceof Uint8Array
+    ? body
+    : new TextEncoder().encode(typeof body === 'string' ? body : JSON.stringify(body));
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+/**
  * Create a mock Response object.
  */
 export function createMockResponse(options: MockResponseOptions = {}): Response {
@@ -21,6 +32,7 @@ export function createMockResponse(options: MockResponseOptions = {}): Response 
   } = options;
 
   const headersObj = new Headers(headers);
+  const bytes = bodyBytes(body);
 
   return {
     ok,
@@ -29,17 +41,17 @@ export function createMockResponse(options: MockResponseOptions = {}): Response 
     headers: headersObj,
     json: vi.fn().mockResolvedValue(body),
     text: vi.fn().mockResolvedValue(JSON.stringify(body)),
-    arrayBuffer: vi.fn().mockResolvedValue(
-      typeof body === 'string'
-        ? new TextEncoder().encode(body).buffer
-        : new TextEncoder().encode(JSON.stringify(body)).buffer
-    ),
+    arrayBuffer: vi.fn().mockResolvedValue(bytes),
     blob: vi.fn().mockResolvedValue(new Blob([JSON.stringify(body)])),
     clone: vi.fn().mockReturnThis(),
-    body: null,
+    // A fresh stream on every read, since one mock response can answer
+    // many requests (the client reads the body through this stream).
+    get body() {
+      return new Blob([bytes]).stream();
+    },
     bodyUsed: false,
     redirected: false,
-    type: 'basic' as ResponseType,
+    type: 'basic' as const,
     url: '',
     formData: vi.fn().mockResolvedValue(new FormData()),
     bytes: vi.fn().mockResolvedValue(new Uint8Array()),

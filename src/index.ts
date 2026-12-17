@@ -7,16 +7,22 @@ export type {
   SaferLayerClientOptions,
   RequestOptions,
   WatermarkInput,
+  PdfWatermarkInput,
   WatermarkOptions,
   
   // Results
   WatermarkResult,
+  PdfWatermarkResult,
+  ResultFor,
   WatermarkStatus,
+  WatermarkPageProgress,
   WatermarkMetadata,
+  PdfWatermarkMetadata,
   HealthCheckResponse,
   
   // Enums/Unions
   FilterName,
+  WatermarkFileType,
   WatermarkJobStatus,
   ImageSize,
 } from './types/index.js';
@@ -33,7 +39,12 @@ export {
   NotReadyError,
   TimeoutError,
   MaxRetriesExceededError,
+  QuotaExceededError,
+  PayloadTooLargeError,
+  PartialFailureError,
 } from './errors/index.js';
+
+export type { BatchFailure, BatchSuccess } from './errors/index.js';
 
 // Resources (for advanced usage)
 export { Watermarks } from './resources/watermarks.js';

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawn } from 'node:child_process';
-import { writeFile, unlink, readFile, mkdir, rm } from 'node:fs/promises';
+import { writeFile, readFile, mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { getTestImageBuffer, isValidPng } from '../helpers/test-image.js';
@@ -186,7 +186,7 @@ describe('CLI E2E Tests', () => {
       });
 
       expect(result.exitCode).toBe(0);
-      expect(result.stdout).toContain('Completed 2 image');
+      expect(result.stdout).toContain('Completed 2 file(s)');
     });
 
     it('supports --skip-filters option', async () => {

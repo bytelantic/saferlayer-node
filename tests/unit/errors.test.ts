@@ -8,8 +8,12 @@ import {
   NotReadyError,
   TimeoutError,
   MaxRetriesExceededError,
+  QuotaExceededError,
+  PayloadTooLargeError,
+  PartialFailureError,
   parseErrorResponse,
 } from '../../src/errors/index.js';
+import type { WatermarkResult } from '../../src/types/index.js';
 
 describe('Error Classes', () => {
   describe('SaferLayerError', () => {
@@ -126,6 +130,63 @@ describe('Error Classes', () => {
     it('has timeoutMs property', () => {
       const error = new TimeoutError('Timed out', 30000);
       expect(error.timeoutMs).toBe(30000);
+    });
+  });
+
+  describe('QuotaExceededError', () => {
+    it('has status 402, code QUOTA_EXCEEDED and the remaining and required units', () => {
+      const error = new QuotaExceededError('Trial quota exceeded', 3, 50);
+      expect(error).toBeInstanceOf(SaferLayerError);
+      expect(error.name).toBe('QuotaExceededError');
+      expect(error.status).toBe(402);
+      expect(error.code).toBe('QUOTA_EXCEEDED');
+      expect(error.trialQuota).toBe(3);
+      expect(error.required).toBe(50);
+    });
+  });
+
+  describe('PayloadTooLargeError', () => {
+    it('has status 413 and keeps the limit message', () => {
+      const error = new PayloadTooLargeError('PDF has 61 pages; the limit is 50');
+      expect(error).toBeInstanceOf(SaferLayerError);
+      expect(error.name).toBe('PayloadTooLargeError');
+      expect(error.status).toBe(413);
+      expect(error.message).toBe('PDF has 61 pages; the limit is 50');
+    });
+  });
+
+  describe('PartialFailureError', () => {
+    const result = (watermarkId: string): WatermarkResult => ({
+      fileType: 'image',
+      watermarkId,
+      image: Buffer.from('png'),
+      metadata: {
+        originalSize: { width: 1, height: 1 },
+        watermarkedSize: { width: 1, height: 1 },
+        processingTime: 1,
+      },
+    });
+
+    it('sorts failures and results by input index and summarizes every failure', () => {
+      const error = new PartialFailureError(
+        [
+          { index: 3, watermarkId: 'wm_3', error: new Error('Processing failed') },
+          { index: 1, error: new Error('Trial quota exceeded') },
+        ],
+        [
+          { index: 2, result: result('wm_2') },
+          { index: 0, result: result('wm_0') },
+        ]
+      );
+
+      expect(error).toBeInstanceOf(SaferLayerError);
+      expect(error.name).toBe('PartialFailureError');
+      expect(error.failures.map(f => f.index)).toEqual([1, 3]);
+      expect(error.results.map(r => r.index)).toEqual([0, 2]);
+      expect(error.message).toBe(
+        '2 of 4 watermark input(s) failed - index 1 (no watermark ID): Trial quota exceeded; ' +
+        'index 3 (wm_3): Processing failed'
+      );
     });
   });
 
@@ -253,5 +314,123 @@ describe('parseErrorResponse', () => {
       expect(e).toBeInstanceOf(SaferLayerError);
       expect((e as SaferLayerError).status).toBe(500);
     }
+  });
+
+  it('throws QuotaExceededError with trialQuota and required for a 402 QUOTA_EXCEEDED', async () => {
+    const response = new Response(JSON.stringify({
+      success: false,
+      code: 'QUOTA_EXCEEDED',
+      error: 'Trial quota exceeded',
+      trialQuota: 12,
+      required: 50,
+    }), { status: 402, statusText: 'Payment Required' });
+
+    const error = await parseErrorResponse(response).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(QuotaExceededError);
+    expect(error).toMatchObject({
+      message: 'Trial quota exceeded',
+      status: 402,
+      code: 'QUOTA_EXCEEDED',
+      trialQuota: 12,
+      required: 50,
+    });
+  });
+
+  it('fails loudly instead of inventing units when a 402 QUOTA_EXCEEDED body lacks them', async () => {
+    const response = new Response(JSON.stringify({
+      success: false,
+      code: 'QUOTA_EXCEEDED',
+      error: 'Trial quota exceeded',
+      trialQuota: 0,
+    }), { status: 402, statusText: 'Payment Required' });
+
+    const error = await parseErrorResponse(response).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(SaferLayerError);
+    expect(error).not.toBeInstanceOf(QuotaExceededError);
+    expect(error).toMatchObject({ status: 402, code: 'QUOTA_EXCEEDED' });
+    expect((error as Error).message).toContain('missing numeric trialQuota and required');
+  });
+
+  it('keeps the code of a 403 ENTERPRISE_ONLY on the SaferLayerError', async () => {
+    const response = new Response(JSON.stringify({
+      success: false,
+      code: 'ENTERPRISE_ONLY',
+      error: 'The API is available to Enterprise accounts only',
+    }), { status: 403, statusText: 'Forbidden' });
+
+    const error = await parseErrorResponse(response).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(SaferLayerError);
+    expect(error).toMatchObject({
+      status: 403,
+      code: 'ENTERPRISE_ONLY',
+      message: 'The API is available to Enterprise accounts only',
+    });
+  });
+
+  it('keeps the code of a 402 that is not QUOTA_EXCEEDED', async () => {
+    const response = new Response(JSON.stringify({
+      success: false,
+      code: 'PRO_REQUIRED',
+      error: 'Upgrade required',
+    }), { status: 402, statusText: 'Payment Required' });
+
+    const error = await parseErrorResponse(response).catch((e: unknown) => e);
+
+    expect(error).not.toBeInstanceOf(QuotaExceededError);
+    expect(error).toMatchObject({ status: 402, code: 'PRO_REQUIRED' });
+  });
+
+  it('throws PayloadTooLargeError with the limit message for 413', async () => {
+    const response = new Response(JSON.stringify({
+      success: false,
+      error: 'File exceeds the 50 MB limit',
+    }), { status: 413, statusText: 'Payload Too Large' });
+
+    const error = await parseErrorResponse(response).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(PayloadTooLargeError);
+    expect((error as Error).message).toBe('File exceeds the 50 MB limit');
+  });
+
+  // The proxy in front of the API refuses an oversized body with an HTML
+  // page, whose status text would name no limit.
+  it('says the upload is too large when a 413 has no JSON body', async () => {
+    const response = new Response('<html><body>413 Request Entity Too Large</body></html>', {
+      status: 413,
+      statusText: 'Request Entity Too Large',
+      headers: { 'Content-Type': 'text/html' },
+    });
+
+    const error = await parseErrorResponse(response).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(PayloadTooLargeError);
+    expect((error as Error).message).toBe('The upload is over the size limit the API accepts');
+  });
+
+  it('does not report a 409 IDEMPOTENCY_IN_PROGRESS as a NotReadyError', async () => {
+    const response = new Response(JSON.stringify({
+      success: false,
+      code: 'IDEMPOTENCY_IN_PROGRESS',
+      error: 'A request with this Idempotency-Key is still being processed',
+    }), { status: 409, statusText: 'Conflict' });
+
+    const error = await parseErrorResponse(response).catch((e: unknown) => e);
+
+    expect(error).not.toBeInstanceOf(NotReadyError);
+    expect(error).toMatchObject({ status: 409, code: 'IDEMPOTENCY_IN_PROGRESS' });
+  });
+
+  it('leaves code undefined when the body has none', async () => {
+    const response = new Response(JSON.stringify({ error: 'Server error' }), {
+      status: 500,
+      statusText: 'Internal Server Error',
+    });
+
+    const error = await parseErrorResponse(response).catch((e: unknown) => e);
+
+    expect((error as SaferLayerError).code).toBeUndefined();
   });
 });
